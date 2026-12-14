@@ -14,7 +14,7 @@ export const TIMEFRAMES = ["1m", "5m", "15m", "1h", "4h", "1d", "1wk"] as const;
 export type Timeframe = (typeof TIMEFRAMES)[number];
 
 const YAHOO: Record<Timeframe, { interval: string; range: string; group?: number }> = {
-  "1m": { interval: "1m", range: "2d" },
+  "1m": { interval: "1m", range: "5d" },
   "5m": { interval: "5m", range: "5d" },
   "15m": { interval: "15m", range: "1mo" },
   "1h": { interval: "60m", range: "3mo" },

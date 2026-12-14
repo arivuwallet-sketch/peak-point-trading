@@ -2,6 +2,10 @@
 
 ChartSage analyzes price history and simulates entries and exits for stocks, commodities, forex and crypto. It does not execute orders. [Read the historical comparison and limitations](docs/replay.md) before using the signals.
 
+## Intraday auction scalper
+
+Select **Nasdaq futures · 5m** to open the paper simulator, or choose **Auction scalper** to use the selected instrument. **Replay NQ sample** runs the pinned historical example in your browser. The separate [auction guide and test results](docs/auction.md) explain the differences between signed trade prints and estimates from candles. The tests showed mixed returns, especially on the one-minute interval. The original chart mode remains the default.
+
 ## Reading a setup
 
 1. Choose a symbol and timeframe. Set the estimated round-trip cost including fees and spread. The price strip shows the most recent observation. The signal uses the previous completed bar and confirmed higher-timeframe data.

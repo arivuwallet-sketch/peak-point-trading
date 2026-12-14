@@ -17,6 +17,9 @@ import { useTrackRecord } from "@/hooks/use-track-record";
 import { Button } from "@/components/ui/button";
 import { RefreshCw, Search, AlertCircle } from "lucide-react";
 
+const AuctionDesk = lazy(() =>
+  import("@/components/AuctionDesk").then((m) => ({ default: m.AuctionDesk })),
+);
 const PriceChart = lazy(() =>
   import("@/components/PriceChart").then((m) => ({ default: m.PriceChart })),
 );
@@ -83,6 +86,7 @@ const MARKETS: { group: string; items: [string, string][] }[] = [
   {
     group: "Indices",
     items: [
+      ["NQ=F", "Nasdaq futures"],
       ["^GSPC", "S&P 500"],
       ["^IXIC", "Nasdaq"],
       ["^NSEI", "Nifty 50"],
@@ -101,6 +105,7 @@ const HTF: Record<Timeframe, Timeframe | null> = {
 };
 
 function Index() {
+  const [scalping, setScalping] = useState(false);
   const [symbol, setSymbol] = useState("BTC-USD");
   const [tf, setTf] = useState<Timeframe>("1h");
   const [custom, setCustom] = useState("");
@@ -128,7 +133,7 @@ function Index() {
       if (!htfTf) throw new Error("No higher timeframe for weekly charts");
       return fetchCandles({ data: { symbol, tf: htfTf } });
     },
-    enabled: !!htfTf,
+    enabled: !!htfTf && !scalping,
     refetchInterval: 120_000,
     retry: 1,
   });
@@ -142,13 +147,13 @@ function Index() {
   const market = symbol + ":" + tf;
   const bars = main.data?.candles;
   const higher = htfTf ? (htf.data?.candles ?? []) : undefined;
-  const record = useTrackRecord(bars, market, higher, cost);
+  const record = useTrackRecord(scalping ? undefined : bars, market, higher, cost);
   const analysis = useMemo(
     () =>
-      bars
+      bars && !scalping
         ? readAt(bars, bars.length - 2, htfTf ? (htf.data?.candles ?? []) : undefined, cost)
         : null,
-    [bars, htfTf, htf.data, cost],
+    [bars, htfTf, htf.data, cost, scalping],
   );
   const last = bars?.at(-1);
   const now = Math.max(clock, main.dataUpdatedAt) / 1000;
@@ -156,7 +161,8 @@ function Index() {
     main.isError || main.fetchStatus === "paused"
       ? "Refresh failed or connection paused."
       : (feedIssue(last, main.data?.quoteTime ?? null, tf, now) ??
-        (htfTf &&
+        (!scalping &&
+        htfTf &&
         (htf.isError ||
           !htf.data ||
           htf.fetchStatus === "paused" ||
@@ -262,197 +268,252 @@ function Index() {
         </div>
       </header>
 
-      <div className="mx-auto grid max-w-[1680px] gap-5 px-5 py-6 xl:grid-cols-[minmax(0,1fr)_400px] xl:grid-rows-[auto_1fr]">
-        <main className="flex min-w-0 flex-col gap-5">
-          {/* Instrument header */}
-          <div className="flex flex-wrap items-end gap-x-8 gap-y-4">
-            <div className="min-w-0">
-              <div className="eyebrow mb-1">
-                {main.data?.type ?? "Market"} · {symbol}
-              </div>
-              <h1 className="serif truncate text-4xl leading-none sm:text-5xl">
-                {known?.[1] ?? main.data?.name ?? symbol}
-              </h1>
-            </div>
-            {last && (
-              <div className="flex min-w-0 flex-wrap items-end gap-3">
-                <div className="font-mono text-3xl font-medium leading-none tabular-nums sm:text-4xl">
-                  {fmtPrice(last.close)}
+      <nav
+        className="mx-auto flex max-w-[1680px] flex-wrap items-center gap-2 px-5 pt-4"
+        aria-label="Analysis mode"
+      >
+        <Button
+          size="sm"
+          variant={scalping ? "outline" : "default"}
+          aria-pressed={!scalping}
+          onClick={() => setScalping(false)}
+        >
+          Chart analysis
+        </Button>
+        <Button
+          size="sm"
+          variant={scalping ? "default" : "outline"}
+          aria-pressed={scalping}
+          onClick={() => {
+            setScalping(true);
+            if (tf !== "1m" && tf !== "5m") setTf("5m");
+          }}
+        >
+          Auction scalper
+        </Button>
+        <Button
+          size="sm"
+          variant="ghost"
+          onClick={() => {
+            selectSymbol("NQ=F");
+            setTf("5m");
+            setScalping(true);
+          }}
+        >
+          Nasdaq futures · 5m
+        </Button>
+      </nav>
+      {scalping ? (
+        <ClientOnly fallback={<ChartLoading />}>
+          <Suspense fallback={<ChartLoading />}>
+            <AuctionDesk
+              key={symbol + tf}
+              symbol={symbol}
+              candles={bars}
+              minutes={tf === "1m" ? 1 : 5}
+              issue={main.isError ? main.error.message : issue}
+              refresh={() => void main.refetch()}
+              onInterval={(m) => setTf(m === 1 ? "1m" : "5m")}
+            />
+          </Suspense>
+        </ClientOnly>
+      ) : (
+        <div className="mx-auto grid max-w-[1680px] gap-5 px-5 py-6 xl:grid-cols-[minmax(0,1fr)_400px] xl:grid-rows-[auto_1fr]">
+          <main className="flex min-w-0 flex-col gap-5">
+            {/* Instrument header */}
+            <div className="flex flex-wrap items-end gap-x-8 gap-y-4">
+              <div className="min-w-0">
+                <div className="eyebrow mb-1">
+                  {main.data?.type ?? "Market"} · {symbol}
                 </div>
-                <span
-                  title={`Change versus the previous ${tf} candle close`}
-                  className={cn(
-                    "rounded-full px-2.5 py-1 font-mono text-xs font-semibold",
-                    chg >= 0 ? "bg-bull/15 text-bull" : "bg-bear/15 text-bear",
-                  )}
-                >
-                  {chg >= 0 ? "▲ +" : "▼ "}
-                  {chg.toFixed(2)}%
-                </span>
-                <span className="pb-1 font-mono text-[10px] uppercase text-muted-foreground">
-                  {main.data?.currency}
-                </span>
+                <h1 className="serif truncate text-4xl leading-none sm:text-5xl">
+                  {known?.[1] ?? main.data?.name ?? symbol}
+                </h1>
               </div>
-            )}
-            <div className="flex w-full flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-1.5 font-mono text-[11px] text-muted-foreground">
-                <span
-                  className={cn(
-                    "h-1.5 w-1.5 shrink-0 rounded-full",
-                    main.isError ? "bg-bear" : main.isFetching ? "live-dot bg-primary" : "bg-bull",
-                  )}
-                />
-                {main.isError
-                  ? "Refresh failed"
-                  : main.isFetching
-                    ? "Updating…"
-                    : `Auto · ${refresh / 1000}s`}
-              </div>
-              <div className="flex max-w-full overflow-x-auto rounded-md border border-border p-0.5">
-                {TIMEFRAMES.map((t) => (
-                  <Button
-                    key={t}
-                    variant="ghost"
-                    size="sm"
-                    aria-label={`${t} timeframe`}
-                    aria-pressed={tf === t}
-                    onClick={() => setTf(t)}
+              {last && (
+                <div className="flex min-w-0 flex-wrap items-end gap-3">
+                  <div className="font-mono text-3xl font-medium leading-none tabular-nums sm:text-4xl">
+                    {fmtPrice(last.close)}
+                  </div>
+                  <span
+                    title={`Change versus the previous ${tf} candle close`}
                     className={cn(
-                      "h-8 shrink-0 rounded px-2.5 py-1 font-mono text-xs transition",
-                      tf === t
-                        ? "bg-primary font-semibold text-primary-foreground"
-                        : "text-muted-foreground hover:bg-accent hover:text-foreground",
+                      "rounded-full px-2.5 py-1 font-mono text-xs font-semibold",
+                      chg >= 0 ? "bg-bull/15 text-bull" : "bg-bear/15 text-bear",
                     )}
                   >
-                    {t}
-                  </Button>
-                ))}
-              </div>
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3 font-mono text-[10px] text-muted-foreground">
-            <span>
-              Yahoo Finance · may be delayed
-              {last
-                ? ` · Bar ${new Date(last.time * 1000).toISOString().slice(0, 16).replace("T", " ")} UTC`
-                : ""}
-            </span>
-            <Button
-              variant="ghost"
-              size="sm"
-              disabled={main.isFetching}
-              onClick={() => {
-                void main.refetch();
-                if (htfTf) void htf.refetch();
-              }}
-              aria-label="Refresh market data"
-            >
-              <RefreshCw className={cn(main.isFetching && "animate-spin")} /> Refresh
-            </Button>
-          </div>
-          {main.isError && main.data && (
-            <div
-              role="alert"
-              className="flex items-center gap-2 border-l-2 border-bear bg-bear/10 p-3 text-xs text-bear"
-            >
-              <AlertCircle className="size-4 shrink-0" /> Refresh failed. Showing the last
-              successful reading; levels may be stale.
-            </div>
-          )}
-          {htfTf && htf.isError && (
-            <p role="status" className="text-xs text-muted-foreground">
-              Higher-timeframe data is unavailable. Multi-timeframe confirmation is incomplete.
-            </p>
-          )}
-          {analysis && prev && (
-            <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-muted-foreground">
-              <div>
-                <p>
-                  Signal bar ·{" "}
-                  {new Date(prev.time * 1000).toISOString().slice(0, 16).replace("T", " ")} UTC ·
-                  Close {fmtPrice(prev.close)}
-                </p>
-                <p>
-                  Provider quote ·{" "}
-                  {main.data?.quoteTime
-                    ? new Date(main.data.quoteTime * 1000)
-                        .toISOString()
-                        .slice(0, 19)
-                        .replace("T", " ") + " UTC"
-                    : "Time unavailable"}
-                </p>
-              </div>
-              <label className="inline-flex items-center gap-2">
-                Round-trip costs
-                <select
-                  className="rounded-md border border-border bg-card p-2 font-mono text-foreground"
-                  value={cost}
-                  onChange={(e) => setCost(Number(e.target.value))}
-                >
-                  {[0, 0.02, 0.05, 0.1, 0.15, 0.25, 0.5, 1].map((x) => (
-                    <option key={x} value={x}>
-                      {x.toFixed(2)}%
-                    </option>
+                    {chg >= 0 ? "▲ +" : "▼ "}
+                    {chg.toFixed(2)}%
+                  </span>
+                  <span className="pb-1 font-mono text-[10px] uppercase text-muted-foreground">
+                    {main.data?.currency}
+                  </span>
+                </div>
+              )}
+              <div className="flex w-full flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-1.5 font-mono text-[11px] text-muted-foreground">
+                  <span
+                    className={cn(
+                      "h-1.5 w-1.5 shrink-0 rounded-full",
+                      main.isError
+                        ? "bg-bear"
+                        : main.isFetching
+                          ? "live-dot bg-primary"
+                          : "bg-bull",
+                    )}
+                  />
+                  {main.isError
+                    ? "Refresh failed"
+                    : main.isFetching
+                      ? "Updating…"
+                      : `Auto · ${refresh / 1000}s`}
+                </div>
+                <div className="flex max-w-full overflow-x-auto rounded-md border border-border p-0.5">
+                  {TIMEFRAMES.map((t) => (
+                    <Button
+                      key={t}
+                      variant="ghost"
+                      size="sm"
+                      aria-label={`${t} timeframe`}
+                      aria-pressed={tf === t}
+                      onClick={() => setTf(t)}
+                      className={cn(
+                        "h-8 shrink-0 rounded px-2.5 py-1 font-mono text-xs transition",
+                        tf === t
+                          ? "bg-primary font-semibold text-primary-foreground"
+                          : "text-muted-foreground hover:bg-accent hover:text-foreground",
+                      )}
+                    >
+                      {t}
+                    </Button>
                   ))}
-                </select>
-              </label>
+                </div>
+              </div>
             </div>
-          )}
-          {/* Chart */}
-          <div className="panel h-[460px] overflow-hidden sm:h-[600px]">
-            {main.isError && !main.data ? (
+
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3 font-mono text-[10px] text-muted-foreground">
+              <span>
+                Yahoo Finance · may be delayed
+                {last
+                  ? ` · Bar ${new Date(last.time * 1000).toISOString().slice(0, 16).replace("T", " ")} UTC`
+                  : ""}
+              </span>
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={main.isFetching}
+                onClick={() => {
+                  void main.refetch();
+                  if (htfTf) void htf.refetch();
+                }}
+                aria-label="Refresh market data"
+              >
+                <RefreshCw className={cn(main.isFetching && "animate-spin")} /> Refresh
+              </Button>
+            </div>
+            {main.isError && main.data && (
               <div
                 role="alert"
-                className="flex h-full flex-col items-center justify-center gap-4 p-6 text-center text-sm text-bear"
+                className="flex items-center gap-2 border-l-2 border-bear bg-bear/10 p-3 text-xs text-bear"
               >
-                <AlertCircle className="size-7" />
-                <p>{main.error.message}. Check the symbol and try again.</p>
-                <Button variant="outline" onClick={() => void main.refetch()}>
-                  Try again
-                </Button>
+                <AlertCircle className="size-4 shrink-0" /> Refresh failed. Showing the last
+                successful reading; levels may be stale.
               </div>
-            ) : !analysis || !main.data ? (
-              <div className="flex h-full flex-col items-center justify-center gap-3 text-muted-foreground">
-                <span className="serif text-2xl italic">
-                  {main.isLoading ? "Reading the tape…" : "Not enough history to analyze."}
-                </span>
-              </div>
-            ) : (
-              <ClientOnly fallback={<ChartLoading />}>
-                <Suspense fallback={<ChartLoading />}>
-                  <PriceChart
-                    key={`${symbol}:${tf}`}
-                    candles={main.data.candles}
-                    analysis={analysis}
-                    paper={paper}
-                  />
-                </Suspense>
-              </ClientOnly>
             )}
-          </div>
-        </main>
+            {htfTf && htf.isError && (
+              <p role="status" className="text-xs text-muted-foreground">
+                Higher-timeframe data is unavailable. Multi-timeframe confirmation is incomplete.
+              </p>
+            )}
+            {analysis && prev && (
+              <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-muted-foreground">
+                <div>
+                  <p>
+                    Signal bar ·{" "}
+                    {new Date(prev.time * 1000).toISOString().slice(0, 16).replace("T", " ")} UTC ·
+                    Close {fmtPrice(prev.close)}
+                  </p>
+                  <p>
+                    Provider quote ·{" "}
+                    {main.data?.quoteTime
+                      ? new Date(main.data.quoteTime * 1000)
+                          .toISOString()
+                          .slice(0, 19)
+                          .replace("T", " ") + " UTC"
+                      : "Time unavailable"}
+                  </p>
+                </div>
+                <label className="inline-flex items-center gap-2">
+                  Round-trip costs
+                  <select
+                    className="rounded-md border border-border bg-card p-2 font-mono text-foreground"
+                    value={cost}
+                    onChange={(e) => setCost(Number(e.target.value))}
+                  >
+                    {[0, 0.02, 0.05, 0.1, 0.15, 0.25, 0.5, 1].map((x) => (
+                      <option key={x} value={x}>
+                        {x.toFixed(2)}%
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+            )}
+            {/* Chart */}
+            <div className="panel h-[460px] overflow-hidden sm:h-[600px]">
+              {main.isError && !main.data ? (
+                <div
+                  role="alert"
+                  className="flex h-full flex-col items-center justify-center gap-4 p-6 text-center text-sm text-bear"
+                >
+                  <AlertCircle className="size-7" />
+                  <p>{main.error.message}. Check the symbol and try again.</p>
+                  <Button variant="outline" onClick={() => void main.refetch()}>
+                    Try again
+                  </Button>
+                </div>
+              ) : !analysis || !main.data ? (
+                <div className="flex h-full flex-col items-center justify-center gap-3 text-muted-foreground">
+                  <span className="serif text-2xl italic">
+                    {main.isLoading ? "Reading the tape…" : "Not enough history to analyze."}
+                  </span>
+                </div>
+              ) : (
+                <ClientOnly fallback={<ChartLoading />}>
+                  <Suspense fallback={<ChartLoading />}>
+                    <PriceChart
+                      key={`${symbol}:${tf}`}
+                      candles={main.data.candles}
+                      analysis={analysis}
+                      paper={paper}
+                    />
+                  </Suspense>
+                </ClientOnly>
+              )}
+            </div>
+          </main>
 
-        <aside className="flex flex-col gap-5 min-w-0 xl:col-start-2 xl:row-span-2 xl:row-start-1 xl:h-fit">
-          {analysis ? (
-            <TradeTicket
-              a={analysis}
-              currency={main.data?.currency}
-              paper={paper}
-              symbol={symbol}
-            />
-          ) : (
-            <div className="panel p-6 text-sm text-muted-foreground">
-              The trade plan appears once data loads.
+          <aside className="flex flex-col gap-5 min-w-0 xl:col-start-2 xl:row-span-2 xl:row-start-1 xl:h-fit">
+            {analysis ? (
+              <TradeTicket
+                a={analysis}
+                currency={main.data?.currency}
+                paper={paper}
+                symbol={symbol}
+              />
+            ) : (
+              <div className="panel p-6 text-sm text-muted-foreground">
+                The trade plan appears once data loads.
+              </div>
+            )}
+          </aside>
+          {analysis && (
+            <div className="min-w-0 xl:col-start-1">
+              <Details a={analysis} htf={htfTf} tf={tf} record={record} />
             </div>
           )}
-        </aside>
-        {analysis && (
-          <div className="min-w-0 xl:col-start-1">
-            <Details a={analysis} htf={htfTf} tf={tf} record={record} />
-          </div>
-        )}
-      </div>
+        </div>
+      )}
       <footer className="mx-auto max-w-[1680px] border-t border-border px-5 py-6 text-xs text-muted-foreground">
         Educational analysis, not financial advice. No method is 100% accurate — always size
         positions so a stop-out is affordable. Free data may be delayed by the exchange.

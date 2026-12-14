@@ -1,0 +1,404 @@
+import { profile, sessionClock, signedVolume, type FlowBar, type Interval } from "./footprint";
+import { netReward } from "./setup";
+
+type Balance = NonNullable<ReturnType<typeof profile>>;
+type Model = "Continuation" | "Return to value";
+type Setup = {
+  model: Model;
+  dir: 1 | -1;
+  edge: number;
+  node: number;
+  stop: number;
+  target: number;
+  targetBasis: string;
+  signal: number;
+  pressure: number;
+  relative: number;
+};
+export type Position = Setup & {
+  time: number;
+  entry: number;
+  risk: number;
+  initialStop: number;
+  exitNext: string | null;
+};
+export type Closed = Position & { exit: number; end: number; reason: string; net: number };
+export type Reading = {
+  balance: Balance | null;
+  vwap: number | null;
+  delta: number;
+  cvd: number;
+  relative: number;
+  state: string;
+  why: string;
+  node: number | null;
+  losses: number;
+  day: string;
+  bar: FlowBar | null;
+};
+type Options = { minutes: Interval; costPct: number; tick?: number; forming?: boolean };
+const efficiency = (bars: FlowBar[]) => {
+  const start = bars[0].open;
+  const distance = bars.reduce(
+    (s, b, i) => s + Math.abs(b.close - (bars[i - 1]?.close ?? start)),
+    0,
+  );
+  return distance ? Math.abs(bars.at(-1)!.close - start) / distance : 0;
+};
+
+function candidate(
+  history: FlowBar[],
+  r: Reading,
+  prior: Balance[],
+  tick: number,
+  cost: number,
+): Setup | null {
+  const ref = r.balance!;
+  const b = history.at(-1)!;
+  const prev = history.slice(-13, -1);
+  const atr =
+    prev.reduce(
+      (s, c, i) =>
+        s +
+        Math.max(
+          c.high - c.low,
+          Math.abs(c.high - (prev[i - 1]?.close ?? c.open)),
+          Math.abs(c.low - (prev[i - 1]?.close ?? c.open)),
+        ),
+      0,
+    ) / prev.length;
+  if (!(atr > 0 && b.volume > 0 && b.high > b.low && r.vwap)) {
+    r.why = "No usable range or volume.";
+    return null;
+  }
+  const outside = b.close > ref.high ? 1 : b.close < ref.low ? -1 : 0;
+  r.state = outside ? (outside > 0 ? "Above value" : "Below value") : "Inside value";
+  // The last bar is the retest. It cannot define the leg being tested.
+  let model: Model, dir: 1 | -1, edge: number;
+  const recent = prev.slice(-6);
+  if (outside) {
+    model = "Continuation";
+    dir = outside;
+    edge = dir > 0 ? ref.high : ref.low;
+    if (
+      dir * r.cvd <= 0 ||
+      !recent.slice(-2).every((c) => dir * (c.close - edge) > 0) ||
+      dir * (b.close - r.vwap) <= 0 ||
+      dir * (prev.at(-1)!.close - recent[0].open) < 0.75 * atr ||
+      efficiency(recent) < 0.25
+    ) {
+      r.why =
+        "Wait for two closes beyond value, an impulse and agreement with VWAP and session delta.";
+      return null;
+    }
+  } else {
+    model = "Return to value";
+    let breach = recent.length - 1;
+    while (breach >= 0 && recent[breach].close >= ref.low && recent[breach].close <= ref.high)
+      breach--;
+    if (breach < 0 || breach === recent.length - 1) {
+      r.why =
+        "Wait for a failed excursion, a completed close back inside value and a separate retest.";
+      return null;
+    }
+    dir = recent[breach].close < ref.low ? 1 : -1;
+    edge = dir > 0 ? ref.low : ref.high;
+    if (
+      dir * (ref.poc - b.close) <= 0 ||
+      !recent.slice(breach + 1).every((c) => dir * (c.close - edge) > 0)
+    ) {
+      r.why = "The reclaim did not hold or price has already reached the point of control.";
+      return null;
+    }
+  }
+  r.state = model + " · " + (dir > 0 ? "Long" : "Short");
+  const leg = profile(recent, 12);
+  const nodes =
+    leg?.nodes.filter((p) => dir * (b.close - p) > 0 && dir * (p - edge) >= -0.5 * atr) ?? [];
+  // Prefer the closest node to the retesting extreme, not a post-signal level.
+  const extreme = dir > 0 ? b.low : b.high;
+  const node = nodes.sort((x, y) => Math.abs(x - extreme) - Math.abs(y - extreme))[0];
+  if (node == null) {
+    r.why = "No qualifying low-volume node on the preceding six bars.";
+    return null;
+  }
+  r.node = node;
+  if (Math.abs(node - extreme) > 0.45 * atr || dir * (prev.at(-1)!.close - node) <= 0) {
+    r.why = "Waiting for a pullback to the marked low-volume node from the setup side.";
+    return null;
+  }
+  const pressure = (dir * r.delta) / b.volume;
+  const closeStrength = (dir * (b.close - extreme)) / (b.high - b.low);
+  if (
+    pressure < 0.2 ||
+    r.relative < 0.8 ||
+    closeStrength < 0.6 ||
+    dir * (b.close - b.open) <= 0 ||
+    dir * (r.delta + signedVolume(prev.at(-1)!)) <= 0
+  ) {
+    r.why =
+      "Retest found. Need a directional close, 20% signed pressure, positive two-bar flow in that direction and 0.8× median volume.";
+    return null;
+  }
+  const buffer = tick > 0 ? 2 * tick : 0.12 * atr;
+  const stop = extreme - dir * buffer;
+  const risk = dir * (b.close - stop);
+  if (risk < 0.35 * atr || risk > 2.5 * atr || stop <= 0) {
+    r.why = "Stop distance falls outside the 0.35–2.5 ATR range.";
+    return null;
+  }
+  if ((b.close * cost) / 100 > 0.1 * risk) {
+    r.why = "Estimated trading cost exceeds 10% of initial risk.";
+    return null;
+  }
+  const dest = prior
+    .map((x) => x.poc)
+    .filter((p) => dir * (p - b.close) > 0 && dir * (p - b.close) <= 3 * risk)
+    .sort((x, y) => dir * (x - y))[0];
+  const raw = model === "Return to value" ? ref.poc : (dest ?? b.close + dir * 2 * risk);
+  const target =
+    tick > 0 ? (dir === 1 ? Math.floor(raw / tick) : Math.ceil(raw / tick)) * tick : raw;
+  const targetBasis =
+    model === "Return to value"
+      ? "prior session POC"
+      : dest != null
+        ? "next prior POC"
+        : "2R projection, no prior POC within 3R";
+  if (model === "Return to value" && Math.abs(target - b.close) > 4 * risk) {
+    r.why = "Prior point of control is more than 4R away.";
+    return null;
+  }
+  if (target <= 0 || netReward(b.close, stop, target, cost) < 1.3) {
+    r.why = "The " + targetBasis + " offers less than 1.3R after modeled costs.";
+    return null;
+  }
+  r.why = "Retest confirmed. Recheck stop distance and net reward at the next open.";
+  return {
+    model,
+    dir,
+    edge,
+    node,
+    stop,
+    target,
+    targetBasis,
+    signal: b.time,
+    pressure,
+    relative: r.relative,
+  };
+}
+
+export function openPaper(s: Setup, b: FlowBar, costPct: number): Position | null {
+  const risk = s.dir * (b.open - s.stop);
+  if (
+    risk <= 0 ||
+    (b.open * costPct) / 100 > 0.1 * risk ||
+    netReward(b.open, s.stop, s.target, costPct) < 1.3
+  )
+    return null;
+  return { ...s, time: b.time, entry: b.open, risk, initialStop: s.stop, exitNext: null };
+}
+
+export function managePaper(
+  p: Position,
+  b: FlowBar,
+  costPct: number,
+  confirmed: boolean,
+  lastBar: boolean,
+  barSeconds = 60,
+): Closed | null {
+  const d = p.dir;
+  const finish = (exit: number, reason: string): Closed => ({
+    ...p,
+    end: b.time,
+    exit,
+    reason,
+    net: (d * (exit - p.entry) - (p.entry * costPct) / 100) / p.risk,
+  });
+  if (d * (b.open - p.stop) <= 0) return finish(b.open, "Opened through stop");
+  if (p.exitNext) return finish(b.open, p.exitNext);
+  if (d * (b.open - p.target) >= 0) return finish(p.target, "Target at open");
+  if (d * ((d > 0 ? b.low : b.high) - p.stop) <= 0)
+    return finish(p.stop, p.stop === p.entry ? "Entry protection" : "Protective stop");
+  if (d * ((d > 0 ? b.high : b.low) - p.target) >= 0) return finish(p.target, p.targetBasis);
+  if (!confirmed) return null;
+  if (lastBar) return finish(b.close, "Session cutoff");
+  const pressure = d * signedVolume(b);
+  if (d * (b.close - p.entry) >= p.risk && pressure >= 0.25 * b.volume && b.volume > 0)
+    p.stop = p.entry;
+  if (d * (b.close - p.node) < 0 && pressure < 0) p.exitNext = "Node failed with opposing pressure";
+  else if (b.time - p.time + barSeconds >= 30 * 60) p.exitNext = "30-minute time limit";
+  return null;
+}
+
+function blank(day: string): Reading {
+  return {
+    day,
+    balance: null,
+    vwap: null,
+    delta: 0,
+    cvd: 0,
+    relative: 0,
+    state: "Waiting",
+    why: "Need a complete prior New York session with volume.",
+    node: null,
+    losses: 0,
+    bar: null,
+  };
+}
+
+// Reconstruct from the visible feed. Never execute a signal in its own bar.
+// Provisional touches are visible separately and excluded from settled stats.
+export function auction(bars: FlowBar[], { minutes, costPct, tick = 0, forming = true }: Options) {
+  const seconds = minutes * 60;
+  const closed: Closed[] = [];
+  if (!(
+    Number.isFinite(costPct) &&
+    costPct >= 0 &&
+    costPct < 100 &&
+    Number.isFinite(tick) &&
+    tick >= 0
+  ))
+    throw Error("Invalid cost or tick.");
+  const balances: Balance[] = [];
+  let history: FlowBar[] = [],
+    r = blank(""),
+    pv = 0,
+    volume = 0;
+  let pending: Setup | null = null,
+    position: Position | null = null,
+    preview: Closed | null = null;
+  let incomplete = 0,
+    skipped = 0,
+    paused = false,
+    regular = false;
+  const vwapLine: { time: number; value: number }[] = [];
+  let block = false;
+  for (let i = 0; i < bars.length; i++) {
+    const b = bars[i],
+      clock = sessionClock(b.time);
+    regular = clock.regular;
+    if (!regular) continue;
+    if (r.day !== clock.day) {
+      const full = history.length === 390 / minutes && history.every((x) => x.volume > 0) && !block;
+      const ref = full ? profile(history) : null;
+      if (ref) {
+        balances.unshift(ref);
+        balances.length = Math.min(5, balances.length);
+      }
+      if (position) incomplete++;
+      r = blank(clock.day);
+      r.balance = ref;
+      position = null;
+      pending = null;
+      history = [];
+      pv = 0;
+      volume = 0;
+      block = false;
+      paused = false;
+    }
+    const confirmed = !forming || i < bars.length - 1;
+    if (
+      clock.minute !== 570 + history.length * minutes ||
+      b.time % seconds !== 0 ||
+      (confirmed && !(b.volume > 0))
+    )
+      block = true;
+    if (block) {
+      if (position) incomplete++;
+      position = null;
+      pending = null;
+      r.why = "Incomplete session or missing volume. Simulation paused until a clean session.";
+      r.state = "Data gap";
+      continue;
+    }
+    if (pending) {
+      position = openPaper(pending, b, costPct);
+      if (!position) {
+        skipped++;
+        r.why = "Open rejected. Stop, cost limit or minimum reward no longer qualifies.";
+      }
+      pending = null;
+    }
+    if (position) {
+      const exit = managePaper(
+        position,
+        b,
+        costPct,
+        confirmed,
+        clock.minute + minutes >= 960,
+        seconds,
+      );
+      if (exit && !confirmed) preview = exit;
+      if (exit && confirmed) {
+        closed.push(exit);
+        if (exit.net < 0) r.losses++;
+        position = null;
+      }
+    }
+    if (!confirmed) {
+      if (position)
+        r.why = preview
+          ? "Waiting for the bar to close."
+          : "Watching for a stop, target or opposing pressure through the node.";
+      break;
+    }
+    r.bar = b;
+    r.node = null;
+    r.delta = signedVolume(b);
+    r.cvd += r.delta;
+    const vols = history
+      .slice(-20)
+      .map((c) => c.volume)
+      .sort((x, y) => x - y);
+    r.relative = vols.length ? b.volume / vols[Math.floor(vols.length / 2)] : 0;
+    pv += b.levels
+      ? (b.buyValue ?? 0) + (b.sellValue ?? 0)
+      : (b.volume * (b.high + b.low + b.close)) / 3;
+    volume += b.volume;
+    r.vwap = pv / volume;
+    vwapLine.push({ time: b.time, value: r.vwap });
+    history.push(b);
+    paused = r.losses >= 3;
+    if (paused) {
+      r.state = "Session locked";
+      r.why = "Three net losses. No more entries this session.";
+    } else if (position) {
+      r.state = "Managing position";
+      r.why = position.exitNext
+        ? position.exitNext + ". Exit at next open."
+        : "Protect the stop and monitor the next close for a failed retest.";
+    } else if (!r.balance) r.why = "Need one complete prior session with volume.";
+    else if (clock.minute + minutes >= 945) {
+      r.state = "Closing window";
+      r.why = "No entries from 15:45 New York time.";
+    } else if (history.length < 13 || clock.minute + minutes < 585)
+      r.why = "Building the opening range and volume baseline.";
+    else pending = candidate(history, r, balances, tick, costPct);
+  }
+  const wins = closed.filter((t) => t.net > 0).length;
+  let net = 0,
+    peak = 0,
+    dd = 0;
+  for (const t of closed) {
+    net += t.net;
+    peak = Math.max(peak, net);
+    dd = Math.max(dd, peak - net);
+  }
+  return {
+    r,
+    position,
+    closed,
+    preview,
+    pending,
+    regular,
+    paused,
+    vwapLine,
+    skipped,
+    incomplete,
+    wins,
+    net,
+    dd,
+  };
+}
+
+export type Auction = ReturnType<typeof auction>;
