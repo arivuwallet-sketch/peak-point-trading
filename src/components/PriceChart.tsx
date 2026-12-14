@@ -1,3 +1,4 @@
+import type { Paper } from "@/hooks/use-paper";
 import { useEffect, useRef } from "react";
 import type { Time } from "lightweight-charts";
 import type { Candle } from "@/lib/market.functions";
@@ -5,7 +6,18 @@ import type { Analysis } from "@/lib/analysis";
 import { decimals } from "@/lib/analysis";
 import { chartTheme as T } from "@/lib/chart-theme";
 
-export function PriceChart({ candles, analysis }: { candles: Candle[]; analysis: Analysis }) {
+export function PriceChart({
+  candles,
+  analysis,
+  paper,
+}: {
+  candles: Candle[];
+  analysis: Analysis;
+  paper: Paper;
+}) {
+  const p = paper.plan;
+  const result = paper.result;
+  const tracking = !!p && !!result && (result.state === "pending" || result.state === "open");
   const ref = useRef<HTMLDivElement>(null);
   const visibleRange = useRef<{ from: number; to: number } | null>(null);
 
@@ -33,7 +45,7 @@ export function PriceChart({ candles, analysis }: { candles: Candle[]; analysis:
       });
       const prec = decimals(analysis.price);
       const pf = { type: "price" as const, precision: prec, minMove: 1 / 10 ** prec };
-      const s = chart.addCandlestickSeries({
+      const s = chart.addSeries(LW.CandlestickSeries, {
         upColor: T.up,
         downColor: T.down,
         wickUpColor: T.up,
@@ -51,21 +63,28 @@ export function PriceChart({ candles, analysis }: { candles: Candle[]; analysis:
         })),
       );
       const line = (vals: number[], color: string, from: number) => {
-        const l = chart.addLineSeries({
+        const l = chart.addSeries(LW.LineSeries, {
           color,
           lineWidth: 1,
           priceLineVisible: false,
           lastValueVisible: false,
           crosshairMarkerVisible: false,
         });
+        const offset = candles.length - 1 - vals.length;
         l.setData(
-          candles.slice(from).map((c, i) => ({ time: c.time as Time, value: vals[i + from] })),
+          vals
+            .slice(from)
+            .map((value, i) => ({
+              time: candles[offset + from + i].time as Time,
+              value,
+            }))
+            .filter((point) => Number.isFinite(point.value)),
         );
       };
       line(analysis.series.ema20, T.ema20, 20);
       line(analysis.series.ema50, T.ema50, 50);
       if (candles.length > 200) line(analysis.series.ema200, T.ema200, 200);
-      line(analysis.series.vwap, "#f97316", 20);
+      if (analysis.indicators.vwap != null) line(analysis.series.vwap, "#f97316", 20);
       line(analysis.series.supertrend, "#14b8a6", 11);
 
       for (const p of analysis.pools)
@@ -140,7 +159,6 @@ export function PriceChart({ candles, analysis }: { candles: Candle[]; analysis:
           title: "",
         });
       }
-      const p = analysis.plan;
       const pl = (price: number, color: string, title: string, style = LW.LineStyle.Solid) =>
         s.createPriceLine({
           price,
@@ -150,17 +168,18 @@ export function PriceChart({ candles, analysis }: { candles: Candle[]; analysis:
           axisLabelVisible: true,
           title,
         });
-      pl(p.entry, T.entry, "ENTRY");
-      if (p.deepEntry != null)
-        pl(p.deepEntry, T.info ?? "#38bdf8", "DEEP", LW.LineStyle.SparseDotted);
-      pl(p.stop, T.stop, "SL");
-      pl(p.tp1, T.tp, "TP1", LW.LineStyle.Dashed);
-      pl(p.tp2, T.tp, "TP2", LW.LineStyle.Dashed);
-      pl(p.tp3, T.tp, "TP3", LW.LineStyle.Dashed);
-      pl(p.trailingStop, T.trail, "TRAIL", LW.LineStyle.SparseDotted);
+      if (tracking) {
+        pl(result.entry ?? p.entry, T.entry, result.entry == null ? "LIMIT" : "FILL");
+        const tightened = result.stop !== p.stop;
+        pl(result.stop, tightened ? T.trail : T.stop, tightened ? "TRAIL" : "SL");
+        [p.tp1, p.tp2, p.tp3].forEach((value, i) => {
+          if (i >= result.fills.length) pl(value, T.tp, "TP" + (i + 1), LW.LineStyle.Dashed);
+        });
+      }
 
       const times = new Set(candles.map((c) => c.time));
-      s.setMarkers(
+      LW.createSeriesMarkers(
+        s,
         analysis.markers
           .filter((m) => times.has(m.time))
           .sort((a, b) => a.time - b.time)
@@ -173,16 +192,23 @@ export function PriceChart({ candles, analysis }: { candles: Candle[]; analysis:
             size: m.bias === "neutral" ? 0.4 : 1,
           })),
       );
-      chart.timeScale().setVisibleLogicalRange(visibleRange.current ?? {
-        from: Math.max(0, candles.length - 150),
-        to: candles.length + 8,
-      });
+      chart.timeScale().setVisibleLogicalRange(
+        visibleRange.current ?? {
+          from: Math.max(0, candles.length - 150),
+          to: candles.length + 8,
+        },
+      );
       const ro = new ResizeObserver(() =>
         chart.applyOptions({ width: el.clientWidth, height: el.clientHeight }),
       );
       ro.observe(el);
       cleanup = () => {
-        visibleRange.current = chart.timeScale().getVisibleLogicalRange();
+        const view = chart.timeScale().getVisibleLogicalRange();
+        // Stay on the latest candle if following price, retain manual pans.
+        visibleRange.current =
+          view && view.to >= candles.length - 1
+            ? { from: candles.length + 8 - (view.to - view.from), to: candles.length + 8 }
+            : view;
         ro.disconnect();
         chart.remove();
       };
@@ -191,13 +217,17 @@ export function PriceChart({ candles, analysis }: { candles: Candle[]; analysis:
       disposed = true;
       cleanup();
     };
-  }, [candles, analysis]);
+  }, [candles, analysis, p, result, tracking]);
 
   return (
     <div
       ref={ref}
       role="img"
-      aria-label={`Price chart with ${candles.length} candles, entry ${analysis.plan.entry}, stop ${analysis.plan.stop}, and first target ${analysis.plan.tp1}`}
+      aria-label={
+        tracking
+          ? `Price chart, paper entry ${result.entry ?? p.entry}, stop ${result.stop}, next target ${result.nextTarget}`
+          : `Chart of ${candles.length} candles. No open paper setup.`
+      }
       className="h-full w-full"
     />
   );

@@ -1,3 +1,12 @@
+import {
+  confirmation,
+  DEFAULT_COST,
+  MIN_REWARD,
+  netReward,
+  objectives,
+  weighEvidence,
+  WARMUP,
+} from "./setup";
 import type { Candle } from "./market.functions";
 import {
   ema,
@@ -91,6 +100,10 @@ export type TradePlan = {
   trailingStop: number;
   riskPct: number;
   rr: [number, number, number];
+  blockers: string[];
+  cautions: string[];
+  netRR: number;
+  costPct: number;
   entryReason: string[];
   stopReason: string;
   tpReason: string[];
@@ -167,7 +180,7 @@ export function trendBias(cs: Candle[]): Bias {
 }
 
 /* ---------------- Main engine ---------------- */
-export function analyze(cs: Candle[], htfBias: Bias | null): Analysis {
+export function analyze(cs: Candle[], htfBias: Bias | null, costPct = DEFAULT_COST): Analysis {
   const c = cs.map((x) => x.close);
   const n = cs.length - 1;
   const price = c[n];
@@ -840,7 +853,7 @@ export function analyze(cs: Candle[], htfBias: Bias | null): Analysis {
 
   /* ----- Volume & order flow ----- */
   const vols = cs.map((x) => x.volume);
-  const vAvg = hasVol ? vols.slice(-20).reduce((s, x) => s + x, 0) / 20 : 0;
+  const vAvg = hasVol ? vols.slice(-21, -1).reduce((s, x) => s + x, 0) / 20 : 0;
   if (hasVol && vAvg > 0 && k.volume > vAvg * 1.5)
     add(
       "Volume",
@@ -878,8 +891,8 @@ export function analyze(cs: Candle[], htfBias: Bias | null): Analysis {
       "Volume",
       "VWAP position",
       price > vwapNow
-        ? `Price ${((price - vwapNow) / A).toFixed(2)} ATR above VWAP ${fmt(vwapNow)} — buyers own the session's average price.`
-        : `Price ${((vwapNow - price) / A).toFixed(2)} ATR below VWAP ${fmt(vwapNow)} — sellers own the session's average price.`,
+        ? `Price ${((price - vwapNow) / A).toFixed(2)} ATR above VWAP ${fmt(vwapNow)} — buyers own the 20-bar average price.`
+        : `Price ${((vwapNow - price) / A).toFixed(2)} ATR below VWAP ${fmt(vwapNow)} — sellers own the 20-bar average price.`,
       price > vwapNow ? "bull" : "bear",
       1,
     );
@@ -902,7 +915,7 @@ export function analyze(cs: Candle[], htfBias: Bias | null): Analysis {
   }
 
   // Volume profile
-  const profile = volumeProfile(cs.slice(-150));
+  const profile = hasVol ? volumeProfile(cs.slice(-150)) : null;
   if (profile) {
     add(
       "Volume profile",
@@ -946,7 +959,7 @@ export function analyze(cs: Candle[], htfBias: Bias | null): Analysis {
       "Higher-timeframe trend",
       htfBias === "neutral"
         ? "Higher timeframe is neutral — lower conviction."
-        : `Higher timeframe trend is ${htfBias === "bull" ? "bullish" : "bearish"}; trading with it improves odds.`,
+        : `Higher timeframe trend is ${htfBias === "bull" ? "bullish" : "bearish"}.`,
       htfBias,
       htfBias === "neutral" ? 0 : 2,
     );
@@ -1075,7 +1088,7 @@ export function analyze(cs: Candle[], htfBias: Bias | null): Analysis {
     add(
       "Liquidity",
       `${lastSweep.bias === "bull" ? "Sell-side" : "Buy-side"} liquidity sweep`,
-      `${n - lastSweep.i === 0 ? "Last candle" : `${n - lastSweep.i} bars ago price`} wicked ${lastSweep.bias === "bull" ? "below" : "above"} the swing ${lastSweep.bias === "bull" ? "low" : "high"} ${fmt(lastSweep.level)} and closed back inside — stops were taken, a reversal ${lastSweep.bias === "bull" ? "up" : "down"} is favoured.${wyckoff}`,
+      `${n - lastSweep.i === 0 ? "Last candle" : `${n - lastSweep.i} bars ago price`} wicked ${lastSweep.bias === "bull" ? "below" : "above"} the swing ${lastSweep.bias === "bull" ? "low" : "high"} ${fmt(lastSweep.level)} and closed back inside — possible sweep, a reversal ${lastSweep.bias === "bull" ? "up" : "down"} is favoured.${wyckoff}`,
       lastSweep.bias,
       poolHit ? 2 : 1.75,
     );
@@ -1095,25 +1108,25 @@ export function analyze(cs: Candle[], htfBias: Bias | null): Analysis {
     const d5 = of.delta.slice(-5).reduce((s, x) => s + x, 0);
     if (pxChg > 0 && cvdChg < 0)
       add(
-        "Order flow",
+        "Order flow estimate",
         "CVD divergence",
-        "Price rose over 20 bars while cumulative volume delta fell — rally lacks aggressive buyers (absorption).",
+        "Price rose over 20 bars while estimated volume delta fell — weaker estimated buying pressure.",
         "bear",
         1.25,
       );
     else if (pxChg < 0 && cvdChg > 0)
       add(
-        "Order flow",
+        "Order flow estimate",
         "CVD divergence",
-        "Price fell over 20 bars while cumulative volume delta rose — sellers are being absorbed.",
+        "Price fell over 20 bars while estimated volume delta rose — weaker estimated selling pressure.",
         "bull",
         1.25,
       );
     else
       add(
-        "Order flow",
+        "Order flow estimate",
         "Delta confirmation",
-        `Cumulative delta ${cvdChg > 0 ? "rising" : "falling"} with price; last 5 bars net ${d5 > 0 ? "buying" : "selling"} pressure.`,
+        `Estimated delta ${cvdChg > 0 ? "rising" : "falling"} with price; last 5 bars net ${d5 > 0 ? "buying" : "selling"} pressure.`,
         cvdChg > 0 ? "bull" : "bear",
         0.75,
       );
@@ -1121,18 +1134,24 @@ export function analyze(cs: Candle[], htfBias: Bias | null): Analysis {
 
   /* ----- Price-action playbook: stage → value → trigger → exits ----- */
   const pb = priceActionPlaybook({
-    cs, atr: a, e20, e50, e200, highs, lows, supports, resist, htfBias, atrPct, fmt,
+    cs,
+    atr: a,
+    e20,
+    e50,
+    e200,
+    highs,
+    lows,
+    supports,
+    resist,
+    htfBias,
+    atrPct,
+    fmt,
   });
   factors.push(...pb.factors);
   const playbook = pb.playbook;
 
-  /* ----- Score, calibrated confidence, grade ----- */
-  const score = factors.reduce(
-    (s, f) => s + (f.bias === "bull" ? f.weight : f.bias === "bear" ? -f.weight : 0),
-    0,
-  );
-  const bullMass = factors.reduce((s, f) => s + (f.bias === "bull" ? f.weight : 0), 0);
-  const bearMass = factors.reduce((s, f) => s + (f.bias === "bear" ? f.weight : 0), 0);
+  /* ----- Weighted score, independent group checks, conflict penalty and grade ----- */
+  const { score, bullMass, bearMass, breadth } = weighEvidence(factors);
   const majority = Math.max(bullMass, bearMass),
     minority = Math.min(bullMass, bearMass);
   // Saturating confidence with conflict penalty: heavy two-sided evidence is NOT conviction.
@@ -1160,13 +1179,20 @@ export function analyze(cs: Candle[], htfBias: Bias | null): Analysis {
   const extended =
     playbook.stretch.overstretched ||
     (long ? R >= 70 || price - e20[n] > 2 * A : R <= 30 || e20[n] - price > 2 * A);
-  const anchors = long
-    ? [ns?.price, e20[n], vwapNow, profile?.poc].filter((x): x is number => x != null && x < price)
-    : [nr?.price, e20[n], vwapNow, profile?.poc].filter((x): x is number => x != null && x > price);
-  const zoneRef = anchors.length ? (long ? Math.max(...anchors) : Math.min(...anchors)) : NaN;
-  const pullback = extended || (Number.isFinite(zoneRef) && Math.abs(price - zoneRef) > 1.2 * A);
-  const canPullback = pullback && Number.isFinite(zoneRef);
-  const entry = canPullback ? zoneRef + dir * 0.1 * A : price;
+  const anchors = [
+    { name: long ? "support" : "resistance", price: long ? ns?.price : nr?.price },
+    { name: "20 EMA", price: e20[n] },
+    { name: "20-bar VWAP", price: vwapNow },
+    { name: "volume profile POC", price: profile?.poc },
+  ]
+    .filter(
+      (x): x is { name: string; price: number } =>
+        x.price != null && (price - x.price) * dir > 0.15 * A,
+    )
+    .sort((x, y) => dir * (y.price - x.price));
+  const anchor = anchors[0];
+  const canPullback = !!anchor && (extended || Math.abs(price - anchor.price) > 1.2 * A);
+  const entry = canPullback ? anchor.price + dir * 0.1 * A : price;
   const entryZone: [number, number] = [
     Math.min(entry, entry - dir * 0.3 * A),
     Math.max(entry, entry - dir * 0.3 * A),
@@ -1187,90 +1213,40 @@ export function analyze(cs: Candle[], htfBias: Bias | null): Analysis {
     return long ? Math.max(...cands) : Math.min(...cands);
   })();
 
-  // Stop: structural swing ± buffer, clamped to [1, 3] ATR from entry
-  const structStop = long
-    ? Math.min(
-        ...lows
-          .filter((l) => l.price < entry)
-          .slice(-1)
-          .map((l) => l.price),
-        ns && ns.price < entry ? ns.price : Infinity,
-      )
-    : Math.max(
-        ...highs
-          .filter((l) => l.price > entry)
-          .slice(-1)
-          .map((l) => l.price),
-        nr && nr.price > entry ? nr.price : -Infinity,
-      );
-  let stop = Number.isFinite(structStop) ? structStop - dir * 1 * A : entry - dir * 1.5 * A;
-  let stopReason = Number.isFinite(structStop)
-    ? `Anchored to the protective swing ${long ? "low" : "high"} at ${fmt(structStop)} plus a 1 ATR buffer — stops parked just beyond an obvious level are exactly where stop hunts happen.`
-    : "No protective swing nearby — volatility stop at 1.5 ATR.";
-  const dist = Math.abs(entry - stop);
-  if (dist < A) {
-    stop = entry - dir * A;
-    stopReason += " Widened to the 1 ATR minimum so normal noise doesn't stop the trade out.";
-  }
-  if (dist > 3 * A) {
-    stop = entry - dir * 3 * A;
-    stopReason += " Capped at 3 ATR to keep risk controlled — reduce position size accordingly.";
-  }
-  const risk = Math.abs(entry - stop);
-
-  // Targets: opposing levels first, liquidity pools override when nearer and outside 1R, then measured objectives
-  const opposing = (long ? resist.map((l) => l.price) : supports.map((l) => l.price)).filter((p) =>
-    long ? p > entry : p < entry,
-  );
-  const poolTgt = long ? poolAbove?.price : poolBelow?.price;
-  const levelTp1 = opposing
-    .filter((p) => Math.abs(p - entry) >= risk)
-    .sort((x, y) => Math.abs(x - entry) - Math.abs(y - entry))[0];
-  const tp1Cands = [
-    levelTp1,
-    poolTgt && Math.abs(poolTgt - entry) >= risk ? poolTgt : undefined,
-  ].filter((x): x is number => x != null);
-  const tp1 = tp1Cands.length
-    ? long
-      ? Math.min(...tp1Cands)
-      : Math.max(...tp1Cands)
-    : entry + dir * 1.5 * risk;
-  const tp2 =
-    opposing
-      .filter((p) => Math.abs(p - entry) >= 2.5 * risk)
-      .sort((x, y) => Math.abs(x - entry) - Math.abs(y - entry))[0] ?? entry + dir * 2.5 * risk;
+  // Use the previous protective swing and the nearest price level. When
+  // structure is too distant, identify the risk limit as a volatility stop.
+  const swing = (long ? lows : highs).filter((l) => (entry - l.price) * dir > 0).at(-1);
+  const level = long ? ns : nr;
+  const structStop = [swing?.price, level?.price]
+    .filter((v): v is number => v != null && (entry - v) * dir > 0)
+    .sort((x, y) => dir * (x - y))[0];
+  const distance = structStop == null ? 1.5 * A : Math.abs(entry - structStop) + A;
+  const risk = Math.min(distance, 3 * A);
+  const stop = entry - dir * risk;
+  const stopReason =
+    structStop == null
+      ? `No protective pivot nearby. The volatility stop at ${fmt(stop)} is 1.5 ATR from entry.`
+      : distance > risk
+        ? `The protective swing at ${fmt(structStop)} with a 1 ATR buffer exceeds the risk limit. The stop at ${fmt(stop)} uses 3 ATR and may trigger before a structural break.`
+        : `The stop at ${fmt(stop)} is 1 ATR beyond the protective ${long ? "low" : "high"} at ${fmt(structStop)}.`;
   const ext =
     upLeg === long
       ? long
         ? swingLo + (swingHi - swingLo) * 1.618
         : swingHi - (swingHi - swingLo) * 1.618
       : NaN;
-  const tp3 =
-    Number.isFinite(ext) && Math.abs(ext - entry) > Math.abs(tp2 - entry)
-      ? ext
-      : entry + dir * 4 * risk;
-  const rr: [number, number, number] = [
-    Math.abs(tp1 - entry) / risk,
-    Math.abs(tp2 - entry) / risk,
-    Math.abs(tp3 - entry) / risk,
-  ];
-  const tpReason = [
-    levelTp1
-      ? `TP1 at the nearest opposing ${long ? "resistance" : "support"} ${fmt(tp1)} — first liquidity pool; bank 50% and move stop to breakeven.`
-      : poolTgt && tp1 === poolTgt
-        ? `TP1 at the ${long ? "equal-highs" : "equal-lows"} liquidity pool ${fmt(tp1)} — resting stops are the magnet; bank 50% just in front of it.`
-        : `TP1 at ${rr[0].toFixed(1)}R (${fmt(tp1)}) — no clean opposing level; secure partial profit.`,
-    `TP2 at ${fmt(tp2)} (${rr[1].toFixed(1)}R) — ${Math.abs(tp2 - entry) >= 2.5 * risk - 1e-9 && opposing.includes(tp2) ? "next major level" : "measured objective"}; take another 30%.`,
-    Number.isFinite(ext) && Math.abs(ext - entry) > Math.abs(tp2 - entry)
-      ? `TP3 at the 1.618 Fibonacci extension ${fmt(tp3)} — runner, managed with the trailing stop.`
-      : `TP3 at ${rr[2].toFixed(1)}R (${fmt(tp3)}) — runner, managed with the trailing stop.`,
-  ];
-
-  // Chandelier trailing stop (real-time exit)
-  const look = cs.slice(-22);
-  const trailingStop = long
-    ? Math.max(...look.map((x) => x.high)) - 3 * A
-    : Math.min(...look.map((x) => x.low)) + 3 * A;
+  const { tp1, tp2, tp3, rr, tpReason, warning } = objectives(
+    entry,
+    stop,
+    dir,
+    long ? resist : supports,
+    long ? poolAbove?.price : poolBelow?.price,
+    ext,
+    fmt,
+  );
+  const netRR = netReward(entry, stop, tp1, costPct);
+  // No trailing exit exists before a fill. The monitor ratchets it after 1R.
+  const trailingStop = stop;
 
   // Grade: conviction + HTF alignment + regime + reward-to-risk
   const gradeScore =
@@ -1288,13 +1264,38 @@ export function analyze(cs: Candle[], htfBias: Bias | null): Analysis {
           : gradeScore >= 28
             ? "C"
             : "D";
-  // Rigour gate: a setup with sub-1.3R to first target or fighting the HTF is not a trade
-  const noTrade = rr[0] < 1.3 || !htfAligned || grade === "D";
-  const status: TradePlan["status"] = noTrade
+  const triggered = [playbook.maee, playbook.mbee].some(
+    (s) => s.status === "TRIGGERED" && s.direction === (long ? "LONG" : "SHORT"),
+  );
+  const signal = confirmation(cs, dir, a[n - 1], e20[n], trending, triggered, fmt);
+  const blockers: string[] = [];
+  if (cs.length < WARMUP) blockers.push(`Need ${WARMUP} closed bars for the signal model.`);
+  if (!htfAligned) blockers.push("The higher-timeframe trend opposes this direction.");
+  if (grade === "D") blockers.push("The evidence is too weak for this setup.");
+  if (c.slice(-20).every((close) => close === price))
+    blockers.push("No movement across the last 20 closes.");
+  if (!(a[n] > 0) || ![entry, stop, tp1, tp2, tp3].every((x) => Number.isFinite(x) && x > 0))
+    blockers.push("Volatility or price levels are outside the supported range.");
+  if (!(netRR >= MIN_REWARD))
+    blockers.push(
+      `TP1 at ${fmt(tp1)} offers ${netRR.toFixed(2)}R after estimated costs. Minimum is ${MIN_REWARD}R.`,
+    );
+  const blocked = blockers.length > 0;
+  if (!strong || breadth < 3)
+    blockers.push(
+      "Require an absolute score of at least 3, strength of 40 and three supporting evidence groups.",
+    );
+  if (extended && !canPullback)
+    blockers.push("Price is stretched and no pullback level is available.");
+  const cautions = [...signal.checks];
+  if (warning) cautions.unshift(warning);
+  if (distance > risk)
+    cautions.push("Volatility stop in use. A buffered structural stop exceeds 3 ATR.");
+  const status: TradePlan["status"] = blocked
     ? "NO TRADE"
-    : strong
-      ? "ACTIVE SETUP"
-      : "WAIT FOR CONFIRMATION";
+    : blockers.length
+      ? "WAIT FOR CONFIRMATION"
+      : "ACTIVE SETUP";
 
   const supporting = factors
     .filter((f) => f.bias === (long ? "bull" : "bear"))
@@ -1308,13 +1309,18 @@ export function analyze(cs: Candle[], htfBias: Bias | null): Analysis {
   for (const su of [playbook.maee, playbook.mbee])
     if (su.status !== "ABSENT" && su.direction === (long ? "LONG" : "SHORT"))
       entryReason.unshift(`${su.name} ${su.status.toLowerCase()}: ${su.note}`);
-  if (canPullback)
-    entryReason.unshift(
-      `Price is extended from value — the disciplined entry is a pullback into ${fmt(entryZone[0])}–${fmt(entryZone[1])} (confluence of ${long ? "support, EMA20/VWAP/POC" : "resistance, EMA20/VWAP/POC"}), not chasing.`,
-    );
-
-  const sizingNote = `Position size = (account equity × 1% risk) ÷ stop distance ${fmt(risk)}. Example: $10,000 account risks $100 → size = $100 ÷ ${fmt(risk)} per unit. Risking more than 1–2% per trade invalidates the edge statistically.`;
-  const timeStop = `Time stop: if price has not reached TP1 within 10 bars of entry, the thesis is not being paid — exit and reassess. Good trades work quickly.`;
+  entryReason.unshift(
+    canPullback
+      ? `Pullback limit at ${fmt(entry)}, 0.1 ATR ahead of ${anchor.name} at ${fmt(anchor.price)}. Cancel after eight bars without a fill.`
+      : `Reference close ${fmt(price)}. Model entry at the next open only if risk and reward still qualify.`,
+    signal.detail,
+    ...cautions,
+    `${breadth} evidence groups lean ${long ? "bullish" : "bearish"}. TP1 offers ${netRR.toFixed(2)}R after ${costPct}% assumed round-trip costs.`,
+  );
+  const sizingNote =
+    "Sizing assumes one unit in the quote currency. Contract multipliers, FX conversion, gaps, fees and slippage can change the loss.";
+  const timeStop =
+    "Without TP1 after 10 completed bars, exit at the next open. Close any remainder after 60 bars at the following open.";
 
   const plan: TradePlan = {
     direction: long ? "LONG" : "SHORT",
@@ -1322,7 +1328,14 @@ export function analyze(cs: Candle[], htfBias: Bias | null): Analysis {
     entryType: canPullback ? "Limit (pullback)" : "Market",
     entry,
     entryZone,
-    deepEntry,
+    deepEntry:
+      deepEntry != null && (deepEntry - stop) * dir > 0 && (entry - deepEntry) * dir > 0
+        ? deepEntry
+        : null,
+    blockers,
+    cautions,
+    netRR,
+    costPct,
     stop,
     tp1,
     tp2,
@@ -1334,16 +1347,15 @@ export function analyze(cs: Candle[], htfBias: Bias | null): Analysis {
     stopReason,
     tpReason,
     exitRules: [
-      `Management mode — ${playbook.management.mode}: ${playbook.management.detail}`,
-      `Real-time trailing exit (Chandelier 3×ATR): ${fmt(trailingStop)} — exit any remaining position on a close ${long ? "below" : "above"} it.`,
-      `After TP1, move stop to breakeven (${fmt(entry)}) — a stopped trade then costs nothing.`,
-      `After TP2, trail the stop below each new swing ${long ? "low" : "high"} instead of the Chandelier.`,
-      `Exit early on a close ${long ? "below" : "above"} the 20 EMA (${fmt(e20[n])}) combined with a MACD histogram flip, a supertrend flip, or an opposing engulfing/pin bar at a key level.`,
+      `Initial stop ${fmt(stop)}. A touch triggers an exit. A gap can produce a worse price.`,
+      "After a 1R excursion, trail three ATR behind the best price over up to 22 bars since entry. Tighten only after a close.",
+      "Reduce by 50%, 30% and 20% at TP1, TP2 and TP3. After TP1, protect at least the entry from the next bar. Trading costs still apply.",
+      "If price closes across the 20 EMA against the position with an adverse MACD histogram flip, exit at the next open.",
       timeStop,
     ],
     sizingNote,
     timeStop,
-    invalidation: `Setup invalid on a close ${long ? "below" : "above"} ${fmt(stop)}${!strong ? ", or if confluence score stays below ±3" : ""}${!htfAligned && htfBias ? ". WARNING: this trades AGAINST the higher-timeframe trend — counter-trend trades demand half size" : ""}.`,
+    invalidation: `Stop on a touch ${long ? "at or below" : "at or above"} ${fmt(stop)}. Skip entries opening through the stop or without ${MIN_REWARD}R net room.`,
   };
 
   return {
@@ -1403,12 +1415,19 @@ export function analyze(cs: Candle[], htfBias: Bias | null): Analysis {
 
 export function decimals(p: number) {
   const a = Math.abs(p);
-  return a >= 1000 ? 2 : a >= 10 ? 2 : a >= 1 ? 4 : a >= 0.01 ? 5 : 8;
+  return a >= 1000 ? 2 : a >= 100 ? 3 : a >= 10 ? 4 : a >= 1 ? 5 : a >= 0.01 ? 6 : 8;
 }
+const formats = new Map<number, Intl.NumberFormat>();
 export function fmtPrice(p: number) {
   if (!Number.isFinite(p)) return "—";
-  return p.toLocaleString("en-US", {
-    minimumFractionDigits: decimals(p),
-    maximumFractionDigits: decimals(p),
-  });
+  const digits = decimals(p);
+  if (!formats.has(digits))
+    formats.set(
+      digits,
+      new Intl.NumberFormat("en-US", {
+        minimumFractionDigits: digits,
+        maximumFractionDigits: digits,
+      }),
+    );
+  return formats.get(digits)!.format(p);
 }

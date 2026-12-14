@@ -4,7 +4,7 @@ import type { Candle } from "@/lib/market.functions";
 
 function walk(n: number, seed = 7): Candle[] {
   let s = seed;
-  const rnd = () => ((s = (s * 16807) % 2147483647) / 2147483647);
+  const rnd = () => (s = (s * 16807) % 2147483647) / 2147483647;
   let px = 100;
   const out: Candle[] = [];
   for (let i = 0; i < n; i++) {
@@ -12,7 +12,14 @@ function walk(n: number, seed = 7): Candle[] {
     px = Math.max(1, px + (rnd() - 0.48) * 2);
     const hi = Math.max(o, px) + rnd();
     const lo = Math.min(o, px) - rnd();
-    out.push({ time: 1700000000 + i * 3600, open: o, high: hi, low: lo, close: px, volume: 1000 + rnd() * 500 });
+    out.push({
+      time: 1700000000 + i * 3600,
+      open: o,
+      high: hi,
+      low: lo,
+      close: px,
+      volume: 1000 + rnd() * 500,
+    });
   }
   return out;
 }
@@ -33,15 +40,19 @@ describe("walk-forward track record", () => {
   const cs = walk(400);
   const res = backtest(cs);
 
-  it("every trade loses at most 1R (stop is the worst case)", () => {
+  it("with continuous opens, a regular stop fill loses at most 1R before costs", () => {
     for (const t of res.trades) expect(t.r).toBeGreaterThanOrEqual(-1.0001 - 1e-9);
   });
 
   it("never looks ahead: future candles don't change earlier trades", () => {
-    const extended = [...cs, ...walk(60, 99).map((c, i) => ({ ...c, time: cs[cs.length - 1].time + (i + 1) * 3600 }))];
+    const extended = [
+      ...cs,
+      ...walk(60, 99).map((c, i) => ({ ...c, time: cs[cs.length - 1].time + (i + 1) * 3600 })),
+    ];
     const later = backtest(extended);
     const closedEarly = res.trades;
-    expect(later.trades.slice(0, closedEarly.length).map((t) => t.time)).toEqual(closedEarly.map((t) => t.time));
+    expect(closedEarly.length).toBeGreaterThan(0);
+    expect(later.trades.slice(0, closedEarly.length)).toEqual(closedEarly);
   });
 
   it("summary stats agree with the trade list", () => {

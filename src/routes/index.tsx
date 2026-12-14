@@ -1,9 +1,13 @@
 import { ClientOnly, createFileRoute } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
-import { lazy, Suspense, useMemo, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import { getCandles, TIMEFRAMES, type Timeframe } from "@/lib/market.functions";
-import { analyze, fmtPrice, trendBias, type Bias } from "@/lib/analysis";
+import { fmtPrice, type Analysis } from "@/lib/analysis";
+import { feedIssue, readAt } from "@/lib/reading";
+import { DEFAULT_COST } from "@/lib/setup";
+import { usePaper, type Paper } from "@/hooks/use-paper";
+import { PaperMonitor } from "@/components/PaperMonitor";
 import { cn } from "@/lib/utils";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { PlaybookPanel } from "@/components/PlaybookPanel";
@@ -30,7 +34,7 @@ export const Route = createFileRoute("/")({
       {
         property: "og:description",
         content:
-          "Entries, stops, targets and real-time exits with the reasoning behind every level.",
+          "Entries, stops, targets and monitored paper exits with the reasoning behind every level.",
       },
       { property: "og:type", content: "website" },
       { name: "twitter:card", content: "summary_large_image" },
@@ -129,15 +133,39 @@ function Index() {
     retry: 1,
   });
 
-  const record = useTrackRecord(main.data?.candles, `${symbol}:${tf}`);
-
-  const analysis = useMemo(() => {
-    if (!main.data || main.data.candles.length < 60) return null;
-    const hb: Bias | null = htf.data ? trendBias(htf.data.candles) : null;
-    return analyze(main.data.candles, hb);
-  }, [main.data, htf.data]);
-
-  const last = main.data?.candles.at(-1);
+  const [cost, setCost] = useState(DEFAULT_COST);
+  const [clock, setClock] = useState(() => Date.now());
+  useEffect(() => {
+    const id = window.setInterval(() => setClock(Date.now()), 10000);
+    return () => window.clearInterval(id);
+  }, []);
+  const market = symbol + ":" + tf;
+  const bars = main.data?.candles;
+  const higher = htfTf ? (htf.data?.candles ?? []) : undefined;
+  const record = useTrackRecord(bars, market, higher, cost);
+  const analysis = useMemo(
+    () =>
+      bars
+        ? readAt(bars, bars.length - 2, htfTf ? (htf.data?.candles ?? []) : undefined, cost)
+        : null,
+    [bars, htfTf, htf.data, cost],
+  );
+  const last = bars?.at(-1);
+  const now = Math.max(clock, main.dataUpdatedAt) / 1000;
+  const issue =
+    main.isError || main.fetchStatus === "paused"
+      ? "Refresh failed or connection paused."
+      : (feedIssue(last, main.data?.quoteTime ?? null, tf, now) ??
+        (htfTf &&
+        (htf.isError ||
+          !htf.data ||
+          htf.fetchStatus === "paused" ||
+          now - htf.dataUpdatedAt / 1000 > 180 ||
+          !htf.data.candles.length ||
+          feedIssue(htf.data.candles.at(-1), htf.data.quoteTime, htfTf, now, 240) !== null)
+          ? "Higher-timeframe confirmation is unavailable."
+          : null));
+  const paper = usePaper(market, bars, analysis?.plan, issue);
   const prev = main.data?.candles.at(-2);
   const chg = last && prev && prev.close !== 0 ? ((last.close - prev.close) / prev.close) * 100 : 0;
 
@@ -153,7 +181,10 @@ function Index() {
             <span className="serif text-3xl italic leading-none">ChartSage</span>
             <span className="h-1.5 w-1.5 translate-y-[-2px] rounded-full bg-primary" />
           </div>
-          <nav aria-label="Market categories" className="flex min-w-0 max-w-full items-center gap-1 overflow-x-auto">
+          <nav
+            aria-label="Market categories"
+            className="flex min-w-0 max-w-full items-center gap-1 overflow-x-auto"
+          >
             {MARKETS.map((g) => (
               <Button
                 key={g.group}
@@ -176,7 +207,7 @@ function Index() {
             onSubmit={(e) => {
               e.preventDefault();
               const value = custom.trim().toUpperCase();
-              if (!/^[A-Z0-9.=^\-]{1,24}$/.test(value)) {
+              if (!/^[A-Z0-9.=^-]{1,24}$/.test(value)) {
                 setSearchError("Enter a valid market symbol, such as AAPL or EURUSD=X.");
                 return;
               }
@@ -198,7 +229,15 @@ function Index() {
             </Button>
           </form>
         </div>
-        {searchError && <p id="search-error" role="alert" className="mx-auto max-w-[1680px] px-5 pb-3 text-sm text-bear">{searchError}</p>}
+        {searchError && (
+          <p
+            id="search-error"
+            role="alert"
+            className="mx-auto max-w-[1680px] px-5 pb-3 text-sm text-bear"
+          >
+            {searchError}
+          </p>
+        )}
         {/* Instrument strip */}
         <div className="border-t border-border">
           <div className="mx-auto flex max-w-[1680px] gap-2 overflow-x-auto px-5 py-2">
@@ -223,7 +262,7 @@ function Index() {
         </div>
       </header>
 
-      <div className="mx-auto grid max-w-[1680px] gap-5 px-5 py-6 xl:grid-cols-[minmax(0,1fr)_400px]">
+      <div className="mx-auto grid max-w-[1680px] gap-5 px-5 py-6 xl:grid-cols-[minmax(0,1fr)_400px] xl:grid-rows-[auto_1fr]">
         <main className="flex min-w-0 flex-col gap-5">
           {/* Instrument header */}
           <div className="flex flex-wrap items-end gap-x-8 gap-y-4">
@@ -257,8 +296,17 @@ function Index() {
             )}
             <div className="flex w-full flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-1.5 font-mono text-[11px] text-muted-foreground">
-                <span className={cn("h-1.5 w-1.5 shrink-0 rounded-full", main.isError ? "bg-bear" : main.isFetching ? "live-dot bg-primary" : "bg-bull")} />
-                {main.isError ? "Refresh failed" : main.isFetching ? "Updating…" : `Auto · ${refresh / 1000}s`}
+                <span
+                  className={cn(
+                    "h-1.5 w-1.5 shrink-0 rounded-full",
+                    main.isError ? "bg-bear" : main.isFetching ? "live-dot bg-primary" : "bg-bull",
+                  )}
+                />
+                {main.isError
+                  ? "Refresh failed"
+                  : main.isFetching
+                    ? "Updating…"
+                    : `Auto · ${refresh / 1000}s`}
               </div>
               <div className="flex max-w-full overflow-x-auto rounded-md border border-border p-0.5">
                 {TIMEFRAMES.map((t) => (
@@ -284,20 +332,85 @@ function Index() {
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3 font-mono text-[10px] text-muted-foreground">
-            <span>Yahoo Finance · may be delayed{last ? ` · Bar ${new Date(last.time * 1000).toISOString().slice(0, 16).replace("T", " ")} UTC` : ""}</span>
-            <Button variant="ghost" size="sm" disabled={main.isFetching} onClick={() => { void main.refetch(); if (htfTf) void htf.refetch(); }} aria-label="Refresh market data">
+            <span>
+              Yahoo Finance · may be delayed
+              {last
+                ? ` · Bar ${new Date(last.time * 1000).toISOString().slice(0, 16).replace("T", " ")} UTC`
+                : ""}
+            </span>
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={main.isFetching}
+              onClick={() => {
+                void main.refetch();
+                if (htfTf) void htf.refetch();
+              }}
+              aria-label="Refresh market data"
+            >
               <RefreshCw className={cn(main.isFetching && "animate-spin")} /> Refresh
             </Button>
           </div>
-          {main.isError && main.data && <div role="alert" className="flex items-center gap-2 border-l-2 border-bear bg-bear/10 p-3 text-xs text-bear"><AlertCircle className="size-4 shrink-0" /> Refresh failed. Showing the last successful reading; levels may be stale.</div>}
-          {htfTf && htf.isError && <p role="status" className="text-xs text-muted-foreground">Higher-timeframe data is unavailable. Multi-timeframe confirmation is incomplete.</p>}
+          {main.isError && main.data && (
+            <div
+              role="alert"
+              className="flex items-center gap-2 border-l-2 border-bear bg-bear/10 p-3 text-xs text-bear"
+            >
+              <AlertCircle className="size-4 shrink-0" /> Refresh failed. Showing the last
+              successful reading; levels may be stale.
+            </div>
+          )}
+          {htfTf && htf.isError && (
+            <p role="status" className="text-xs text-muted-foreground">
+              Higher-timeframe data is unavailable. Multi-timeframe confirmation is incomplete.
+            </p>
+          )}
+          {analysis && prev && (
+            <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-muted-foreground">
+              <div>
+                <p>
+                  Signal bar ·{" "}
+                  {new Date(prev.time * 1000).toISOString().slice(0, 16).replace("T", " ")} UTC ·
+                  Close {fmtPrice(prev.close)}
+                </p>
+                <p>
+                  Provider quote ·{" "}
+                  {main.data?.quoteTime
+                    ? new Date(main.data.quoteTime * 1000)
+                        .toISOString()
+                        .slice(0, 19)
+                        .replace("T", " ") + " UTC"
+                    : "Time unavailable"}
+                </p>
+              </div>
+              <label className="inline-flex items-center gap-2">
+                Round-trip costs
+                <select
+                  className="rounded-md border border-border bg-card p-2 font-mono text-foreground"
+                  value={cost}
+                  onChange={(e) => setCost(Number(e.target.value))}
+                >
+                  {[0, 0.02, 0.05, 0.1, 0.15, 0.25, 0.5, 1].map((x) => (
+                    <option key={x} value={x}>
+                      {x.toFixed(2)}%
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+          )}
           {/* Chart */}
           <div className="panel h-[460px] overflow-hidden sm:h-[600px]">
             {main.isError && !main.data ? (
-              <div role="alert" className="flex h-full flex-col items-center justify-center gap-4 p-6 text-center text-sm text-bear">
+              <div
+                role="alert"
+                className="flex h-full flex-col items-center justify-center gap-4 p-6 text-center text-sm text-bear"
+              >
                 <AlertCircle className="size-7" />
                 <p>{main.error.message}. Check the symbol and try again.</p>
-                <Button variant="outline" onClick={() => void main.refetch()}>Try again</Button>
+                <Button variant="outline" onClick={() => void main.refetch()}>
+                  Try again
+                </Button>
               </div>
             ) : !analysis || !main.data ? (
               <div className="flex h-full flex-col items-center justify-center gap-3 text-muted-foreground">
@@ -306,24 +419,39 @@ function Index() {
                 </span>
               </div>
             ) : (
-              <ClientOnly fallback={<ChartLoading />}><Suspense fallback={<ChartLoading />}>
-                <PriceChart key={`${symbol}:${tf}`} candles={main.data.candles} analysis={analysis} />
-              </Suspense></ClientOnly>
+              <ClientOnly fallback={<ChartLoading />}>
+                <Suspense fallback={<ChartLoading />}>
+                  <PriceChart
+                    key={`${symbol}:${tf}`}
+                    candles={main.data.candles}
+                    analysis={analysis}
+                    paper={paper}
+                  />
+                </Suspense>
+              </ClientOnly>
             )}
           </div>
-
-          {analysis && <Details a={analysis} htf={htfTf} tf={tf} record={record} />}
         </main>
 
-        <aside className="flex flex-col gap-5 xl:sticky xl:top-[124px] xl:h-fit">
+        <aside className="flex flex-col gap-5 min-w-0 xl:col-start-2 xl:row-span-2 xl:row-start-1 xl:h-fit">
           {analysis ? (
-            <TradeTicket a={analysis} currency={main.data?.currency} />
+            <TradeTicket
+              a={analysis}
+              currency={main.data?.currency}
+              paper={paper}
+              symbol={symbol}
+            />
           ) : (
             <div className="panel p-6 text-sm text-muted-foreground">
               The trade plan appears once data loads.
             </div>
           )}
         </aside>
+        {analysis && (
+          <div className="min-w-0 xl:col-start-1">
+            <Details a={analysis} htf={htfTf} tf={tf} record={record} />
+          </div>
+        )}
       </div>
       <footer className="mx-auto max-w-[1680px] border-t border-border px-5 py-6 text-xs text-muted-foreground">
         Educational analysis, not financial advice. No method is 100% accurate — always size
@@ -334,29 +462,59 @@ function Index() {
 }
 
 function ChartLoading() {
-  return <div role="status" className="flex h-full items-center justify-center text-sm text-muted-foreground">Loading chart…</div>;
+  return (
+    <div
+      role="status"
+      className="flex h-full items-center justify-center text-sm text-muted-foreground"
+    >
+      Loading chart…
+    </div>
+  );
 }
 
-type A = ReturnType<typeof analyze>;
+type A = Analysis;
 
-function TradeTicket({ a, currency }: { a: A; currency?: string | undefined }) {
-  const p = a.plan;
+function TradeTicket({
+  a,
+  currency,
+  paper,
+  symbol,
+}: {
+  symbol: string;
+  a: A;
+  currency?: string | undefined;
+  paper: Paper;
+}) {
+  const p = paper.plan ?? a.plan;
   const long = p.direction === "LONG";
-  const tone = a.verdict.includes("BUY") ? "bull" : a.verdict.includes("SELL") ? "bear" : "neutral";
+  const inactive =
+    !!paper.issue ||
+    a.plan.status !== "ACTIVE SETUP" ||
+    (!paper.pinned && (paper.result?.state === "cancelled" || paper.result?.state === "closed"));
+  const headline = paper.issue
+    ? "Paused"
+    : inactive
+      ? a.plan.status === "WAIT FOR CONFIRMATION"
+        ? "Wait"
+        : "No trade"
+      : a.plan.direction === "LONG"
+        ? "Long setup"
+        : "Short setup";
+  const tone = inactive ? "neutral" : a.plan.direction === "LONG" ? "bull" : "bear";
   const ladder = [
     { k: "TP3", v: p.tp3, r: p.rr[2], c: "text-bull" },
     { k: "TP2", v: p.tp2, r: p.rr[1], c: "text-bull" },
     { k: "TP1", v: p.tp1, r: p.rr[0], c: "text-bull" },
     { k: "Entry", v: p.entry, r: null, c: "text-primary", sub: p.entryType },
     ...(p.deepEntry != null
-      ? [{ k: "Deep limit", v: p.deepEntry, r: null, c: "text-info", sub: "golden pocket / OB" }]
+      ? [{ k: "Deep reference", v: p.deepEntry, r: null, c: "text-info", sub: "alternative only" }]
       : []),
-    { k: "Trail", v: p.trailingStop, r: null, c: "text-info", sub: "live exit" },
-    { k: "Stop", v: p.stop, r: null, c: "text-bear", sub: `${p.riskPct.toFixed(2)}% risk` },
+    { k: "Stop", v: p.stop, r: null, c: "text-bear", sub: `${p.riskPct.toFixed(2)}% distance` },
   ].sort((x, y) => (long ? y.v - x.v : x.v - y.v));
 
   return (
     <>
+      <PaperMonitor paper={paper} symbol={symbol} />
       <div className="panel overflow-hidden">
         <div
           className={cn(
@@ -366,7 +524,7 @@ function TradeTicket({ a, currency }: { a: A; currency?: string | undefined }) {
         />
         <div className="p-5">
           <div className="flex items-center justify-between">
-            <span className="eyebrow">The verdict</span>
+            <span className="eyebrow">Latest closed signal</span>
             <span
               className={cn(
                 "rounded-full px-2.5 py-0.5 font-mono text-[11px] font-semibold",
@@ -386,24 +544,47 @@ function TradeTicket({ a, currency }: { a: A; currency?: string | undefined }) {
               tone === "bull" ? "text-bull" : tone === "bear" ? "text-bear" : "text-foreground",
             )}
           >
-            {a.verdict.charAt(0) + a.verdict.slice(1).toLowerCase()}
+            {headline}
           </div>
           <div className="mt-5 grid grid-cols-3 gap-3 border-t border-border pt-4">
             <Stat k="Confluence" v={`${a.score > 0 ? "+" : ""}${a.score.toFixed(1)}`} />
-            <Stat k="Signal strength" v={`${a.confidence}%`} />
+            <Stat k="Signal strength" v={`${a.confidence}/100`} />
             <Stat
-              k="Status"
-              v={p.status === "ACTIVE SETUP" ? "Active" : p.status === "NO TRADE" ? "No trade" : "Wait"}
-              cls={
-                p.status === "ACTIVE SETUP"
-                  ? "text-bull"
-                  : p.status === "NO TRADE"
-                    ? "text-bear"
-                    : "text-primary"
-              }
+              k="TP1 net R"
+              v={Number.isFinite(a.plan.netRR) ? a.plan.netRR.toFixed(2) : "—"}
+              cls={inactive ? "text-muted-foreground" : "text-bull"}
             />
           </div>
-          <p className="mt-3 text-[10px] text-muted-foreground">Rule-based score, not a probability of profit.</p>
+          <p className="mt-3 text-[10px] text-muted-foreground">
+            Rule-based strength. Win rate is measured separately in Track record.
+          </p>
+          {inactive && (
+            <ul
+              className="mt-4 space-y-2 border-l-2 border-primary pl-3 text-xs leading-relaxed"
+              role="status"
+            >
+              {paper.issue && <li>{paper.issue} New setups paused.</li>}
+              {a.plan.blockers.map((reason) => (
+                <li key={reason}>{reason}</li>
+              ))}
+              {!paper.pinned && paper.result && <li>{paper.result.reason}</li>}
+            </ul>
+          )}
+          {a.plan.cautions.length > 0 && (
+            <details
+              className="mt-3 rounded-md bg-secondary p-3 text-xs leading-relaxed"
+              open={!inactive}
+            >
+              <summary className="cursor-pointer font-semibold">
+                Cautions · {a.plan.cautions.length}
+              </summary>
+              <ul className="mt-2 space-y-1">
+                {a.plan.cautions.map((c) => (
+                  <li key={c}>{c}</li>
+                ))}
+              </ul>
+            </details>
+          )}
           <div className="mt-4 h-1 overflow-hidden rounded-full bg-secondary">
             <div
               className={cn(
@@ -418,7 +599,9 @@ function TradeTicket({ a, currency }: { a: A; currency?: string | undefined }) {
 
       <div className="panel p-5">
         <div className="mb-4 flex items-center justify-between">
-          <span className="eyebrow">Trade ticket</span>
+          <span className="eyebrow">
+            {paper.pinned ? "Tracked signal levels" : inactive ? "Scenario only" : "Signal levels"}
+          </span>
           <span
             className={cn(
               "rounded px-2 py-0.5 font-mono text-[11px] font-bold",
@@ -428,18 +611,23 @@ function TradeTicket({ a, currency }: { a: A; currency?: string | undefined }) {
             {long ? "▲ LONG" : "▼ SHORT"}
           </span>
         </div>
-        {p.status !== "ACTIVE SETUP" && (
-          <p role="status" className="mb-3 border-l-2 border-primary bg-primary/10 px-3 py-2 text-xs text-foreground">
-            {p.status === "NO TRADE"
-              ? "No trade right now. These prices are for planning only — don't place them as orders."
-              : "Wait for confirmation. Don't enter until the entry conditions are met."}
-          </p>
-        )}
+        <p className="mb-3 border-l-2 border-primary bg-primary/10 px-3 py-2 text-xs text-foreground">
+          {paper.pinned
+            ? "Original plan. Current protection and remaining size appear in the paper monitor."
+            : inactive
+              ? "For analysis only. The entry conditions are not satisfied."
+              : "Signal prices are references. The paper monitor uses the simulated fill and updated stop."}
+        </p>
         <ol className="relative">
           <span className="absolute bottom-3 left-[5px] top-3 w-px bg-border" />
           {ladder.map((l) => (
             <li key={l.k} className="relative flex items-center gap-3 py-2">
-              <span className={cn("relative z-10 h-[11px] w-[11px] rounded-full border-2 border-card bg-current", l.c)} />
+              <span
+                className={cn(
+                  "relative z-10 h-[11px] w-[11px] rounded-full border-2 border-card bg-current",
+                  l.c,
+                )}
+              />
               <div className="flex-1">
                 <div className="text-sm font-semibold">{l.k}</div>
                 {(l.sub || l.r != null) && (
@@ -474,16 +662,30 @@ function TradeTicket({ a, currency }: { a: A; currency?: string | undefined }) {
               </TabsTrigger>
             ))}
           </TabsList>
-          <TabsContent value="entry"><Reasons items={p.entryReason} /></TabsContent>
+          <TabsContent value="entry">
+            <Reasons items={p.entryReason} />
+          </TabsContent>
           <TabsContent value="stop">
             <Reasons items={[p.stopReason]} />
             <p className="mt-3 border-l-2 border-bear pl-3 text-xs text-bear">{p.invalidation}</p>
           </TabsContent>
-          <TabsContent value="tp"><Reasons items={p.tpReason} /></TabsContent>
-          <TabsContent value="exit"><Reasons items={p.exitRules} /></TabsContent>
+          <TabsContent value="tp">
+            <Reasons items={p.tpReason} />
+          </TabsContent>
+          <TabsContent value="exit">
+            <Reasons items={p.exitRules} />
+          </TabsContent>
           <TabsContent value="size">
-            <RiskCalculator entry={p.entry} stop={p.stop} tp1={p.tp1} tp2={p.tp2} currency={currency} />
-            <div className="mt-4 border-t border-border pt-3"><Reasons items={[p.sizingNote]} /></div>
+            <RiskCalculator
+              entry={p.entry}
+              stop={p.stop}
+              tp1={p.tp1}
+              tp2={p.tp2}
+              currency={currency}
+            />
+            <div className="mt-4 border-t border-border pt-3">
+              <Reasons items={[p.sizingNote]} />
+            </div>
           </TabsContent>
         </Tabs>
       </div>
@@ -491,7 +693,17 @@ function TradeTicket({ a, currency }: { a: A; currency?: string | undefined }) {
   );
 }
 
-function Details({ a, htf, tf, record }: { a: A; htf: Timeframe | null; tf: Timeframe; record: ReturnType<typeof useTrackRecord> }) {
+function Details({
+  a,
+  htf,
+  tf,
+  record,
+}: {
+  a: A;
+  htf: Timeframe | null;
+  tf: Timeframe;
+  record: ReturnType<typeof useTrackRecord>;
+}) {
   const groups = [...new Set(a.factors.map((f) => f.group))];
   const ind: [string, string][] = [
     ["RSI 14", a.indicators.rsi.toFixed(1)],
@@ -505,7 +717,9 @@ function Details({ a, htf, tf, record }: { a: A; htf: Timeframe | null; tf: Time
     ["CCI 20", Number.isFinite(a.indicators.cci) ? a.indicators.cci.toFixed(0) : "—"],
     [
       "MFI 14",
-      a.indicators.mfi != null && Number.isFinite(a.indicators.mfi) ? a.indicators.mfi.toFixed(0) : "—",
+      a.indicators.mfi != null && Number.isFinite(a.indicators.mfi)
+        ? a.indicators.mfi.toFixed(0)
+        : "—",
     ],
     ["ATR 14", `${fmtPrice(a.atr)} · ${a.indicators.atrPct.toFixed(0)}%ile`],
     ["Regime", a.regime],
@@ -519,17 +733,27 @@ function Details({ a, htf, tf, record }: { a: A; htf: Timeframe | null; tf: Time
     ["Location", `${a.premium.zone} · ${a.premium.pct.toFixed(0)}%`],
   ];
   return (
-    <Tabs defaultValue="playbook" className="panel p-5">
+    <Tabs defaultValue="playbook" className="panel min-w-0 p-5">
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
         <h2 className="serif text-3xl">
           The reading{htf && <span className="text-muted-foreground"> · HTF {htf}</span>}
         </h2>
-        <TabsList className="max-w-full bg-secondary p-0.5">
-          <TabsTrigger value="playbook" className="text-xs">Playbook</TabsTrigger>
-          <TabsTrigger value="reading" className="text-xs">Analysis</TabsTrigger>
-          <TabsTrigger value="indicators" className="text-xs">Indicators</TabsTrigger>
-          <TabsTrigger value="levels" className="text-xs">Levels</TabsTrigger>
-          <TabsTrigger value="record" className="text-xs">Track record</TabsTrigger>
+        <TabsList className="h-auto max-w-full flex-wrap bg-secondary p-0.5">
+          <TabsTrigger value="playbook" className="text-xs">
+            Playbook
+          </TabsTrigger>
+          <TabsTrigger value="reading" className="text-xs">
+            Analysis
+          </TabsTrigger>
+          <TabsTrigger value="indicators" className="text-xs">
+            Indicators
+          </TabsTrigger>
+          <TabsTrigger value="levels" className="text-xs">
+            Levels
+          </TabsTrigger>
+          <TabsTrigger value="record" className="text-xs">
+            Track record
+          </TabsTrigger>
         </TabsList>
       </div>
 
@@ -538,6 +762,9 @@ function Details({ a, htf, tf, record }: { a: A; htf: Timeframe | null; tf: Time
       </TabsContent>
 
       <TabsContent value="playbook">
+        <p className="mb-3 text-xs text-muted-foreground">
+          Pattern examples are evaluated separately. The trade ticket applies the combined filters.
+        </p>
         <PlaybookPanel pb={a.playbook} />
       </TabsContent>
 
@@ -554,7 +781,11 @@ function Details({ a, htf, tf, record }: { a: A; htf: Timeframe | null; tf: Time
                       <span
                         className={cn(
                           "mt-0.5 shrink-0 font-mono text-xs",
-                          f.bias === "bull" ? "text-bull" : f.bias === "bear" ? "text-bear" : "text-muted-foreground",
+                          f.bias === "bull"
+                            ? "text-bull"
+                            : f.bias === "bear"
+                              ? "text-bear"
+                              : "text-muted-foreground",
                         )}
                       >
                         {f.bias === "bull" ? "▲" : f.bias === "bear" ? "▼" : "●"}
@@ -596,7 +827,11 @@ function Details({ a, htf, tf, record }: { a: A; htf: Timeframe | null; tf: Time
           />
           <LevelList
             title="Fibonacci retracement"
-            rows={a.fib.map((f) => ({ k: String(f.level), v: fmtPrice(f.price), c: "text-foreground" }))}
+            rows={a.fib.map((f) => ({
+              k: String(f.level),
+              v: fmtPrice(f.price),
+              c: "text-foreground",
+            }))}
           />
           {a.profile && (
             <LevelList
@@ -610,7 +845,7 @@ function Details({ a, htf, tf, record }: { a: A; htf: Timeframe | null; tf: Time
           )}
           {a.pools.length > 0 && (
             <LevelList
-              title="Liquidity pools (resting stops)"
+              title="Estimated liquidity pools"
               rows={a.pools.map((pl) => ({
                 k: pl.kind === "equal-highs" ? "Buy-side (BSL)" : "Sell-side (SSL)",
                 v: `${fmtPrice(pl.price)}  ×${pl.touches}`,
@@ -624,13 +859,22 @@ function Details({ a, htf, tf, record }: { a: A; htf: Timeframe | null; tf: Time
   );
 }
 
-function LevelList({ title, rows }: { title: string; rows: { k: string; v: string; c: string }[] }) {
+function LevelList({
+  title,
+  rows,
+}: {
+  title: string;
+  rows: { k: string; v: string; c: string }[];
+}) {
   return (
     <section>
       <div className="eyebrow mb-2 border-b border-border pb-2">{title}</div>
       <ul>
         {rows.map((r, i) => (
-          <li key={i} className="flex justify-between border-b border-border/50 py-1.5 text-sm last:border-0">
+          <li
+            key={i}
+            className="flex justify-between border-b border-border/50 py-1.5 text-sm last:border-0"
+          >
             <span className="text-muted-foreground">{r.k}</span>
             <span className={cn("whitespace-pre font-mono tabular-nums", r.c)}>{r.v}</span>
           </li>
@@ -654,7 +898,9 @@ function Reasons({ items }: { items: string[] }) {
     <ol className="space-y-2.5">
       {items.map((r, i) => (
         <li key={i} className="flex gap-3 text-[13px] leading-relaxed">
-          <span className="font-mono text-[11px] text-primary">{String(i + 1).padStart(2, "0")}</span>
+          <span className="font-mono text-[11px] text-primary">
+            {String(i + 1).padStart(2, "0")}
+          </span>
           <span className="text-foreground/90">{r}</span>
         </li>
       ))}

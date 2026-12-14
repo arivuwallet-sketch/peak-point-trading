@@ -1,6 +1,18 @@
-# Apex Trader Insight
+# ChartSage · Peak Point Trading
 
-you need to build a professional level live trading chart reader(stocks, commodities, forex, cryptos... everything). It need to analyze and read the chart deeply like a 30+ year professional, it should be more accurate and precise and it need to show perfect entry and real-time exit level, stop loss and take profit and perfect reason for those entry and exit. it need to read the chart using advanced methods
+ChartSage analyzes price history and simulates entries and exits for stocks, commodities, forex and crypto. It does not execute orders. [Read the historical comparison and limitations](docs/replay.md) before using the signals.
+
+## Reading a setup
+
+1. Choose a symbol and timeframe. Set the estimated round-trip cost including fees and spread. The price strip shows the most recent observation. The signal uses the previous completed bar and confirmed higher-timeframe data.
+2. Review the blockers, cautions and entry reasoning. A local obstacle can sit closer than TP1. The deeper reference is an alternative level only. The standard simulation uses one entry.
+3. Select **Track this setup** on an eligible preview. This stores one paper ticket per symbol and timeframe in this browser. The simulated fill can predate the click because replay begins at the open after the signal. The levels, original cost assumption and direction stay pinned while the chart evaluates newer signals. **Clear tracked setup** returns to the current preview.
+4. Check the current exit stop, next target, remaining size and fill reasons. The history is replayed from the saved signal whenever prices refresh. If the signal rolls out of available history the monitor pauses. A revision to price history can revise simulated fills.
+5. Open **Track record** to see historical outcomes after estimated costs. Win rate, profit factor and drawdown use completed trades. The more recent slice overlaps the overall sample.
+
+Yahoo chart refreshes run every 10 or 20 seconds while active. New setups pause if the quote is missing or more than two minutes old. The higher-timeframe feed has a four-minute allowance. A bar is confirmed by the next bar, which can leave a closed market one candle behind. The app cannot monitor an inactive browser reliably.
+
+For open BTC-USD, ETH-USD, SOL-USD and XRP-USD simulations, the browser also subscribes to the [Coinbase Exchange ticker](https://docs.cdp.coinbase.com/exchange/websocket-feed/channels). Bid alerts apply to long exits and ask alerts to short exits. These venue-specific alerts do not change the Yahoo paper fills. A disconnected feed can miss crossings. No order is sent.
 
 ## Analysis engine
 
@@ -8,10 +20,10 @@ The confluence engine lives in `src/lib/` (`indicators.ts` · `analysis.ts` · `
 
 - **Indicators** — EMA 20/50/200, RSI + StochRSI, MACD, ADX/DMI, CCI, ATR (with 200-bar percentile volatility regime), Bollinger + Keltner (TTM squeeze), Supertrend, Ichimoku cloud, rolling VWAP with ±1σ/±2σ bands, OBV, MFI, linear-regression slope/R², Kaufman efficiency ratio, volume profile (POC / VAH / VAL).
 - **Structure** — swing pivots, HH/HL classification, BOS vs CHoCH, push-count exhaustion gauge, trendline projection, Fibonacci retracements/extensions, premium/discount location in the dealing range.
-- **Smart money** — fair value gaps + inversions, order blocks + breakers, supply/demand zones (with freshness and impulse-ATR scoring), liquidity sweeps, equal-highs/lows liquidity pools (Wyckoff spring/upthrust recognition), order-flow delta/CVD.
-- **Confluence engine** — regime-aware factor weighting (trend tactics discounted in ranges and vice versa), conflict-penalised calibrated confidence, A+→D setup grading, higher-timeframe alignment gate.
+- **Smart money** — fair value gaps + inversions, order blocks + breakers, supply/demand zones (with freshness and impulse-ATR scoring), liquidity sweeps, equal-highs/lows liquidity pools (Wyckoff spring/upthrust recognition), estimated delta/CVD from candle location and volume.
+- **Confluence engine** — regime-aware factor weighting (trend tactics discounted in ranges and vice versa), a rule-based strength score with a penalty for conflict, A+→D setup grading, higher-timeframe alignment gate.
 - **Price-action playbook** (`playbook.ts`) — Wyckoff/Weinstein 4-stage market structure, strong/healthy/weak trend by pullback depth, overstretch from the 50 MA, candle reading by close location + relative size, classic reversal triggers, MAEE reversal and MBEE breakout checklists (power move, rejection, significance, buildup tightness, 20 MA catch-up, traffic), pre-breakout entry, S/R wear-out and triangle pressure, hidden strength/weakness, ATR exhaustion, trending vs mean-reverting test, HTF-based ride/hybrid/swing management, volatility cycle.
-- **Trade plan** — market vs pullback vs deep-limit entries (value confluence: EMA20/VWAP/POC/order block/golden pocket), structure-anchored ATR-buffered stops, targets from opposing levels and liquidity pools with a minimum-R rigour gate (sub-1.3R → NO TRADE), Chandelier 3×ATR live trailing exit, breakeven/swing-trail rules, time stop, and 1%-risk position sizing.
+- **Trade plan** — market or pullback entries, stop and target explanations, at least 1.3R to TP1 after modeled costs, and warnings for nearby resistance or support. The stop uses a protective swing with a volatility buffer or an explicit volatility fallback. The paper monitor and worker share the same execution rules in `src/lib/execution.ts`.
 
 This project was built with [Lovable](https://lovable.dev).
 
