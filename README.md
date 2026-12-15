@@ -8,6 +8,8 @@ Select **Nasdaq futures · 5m** to open the paper simulator, or choose **Auction
 
 Choose **Opening range · 15m** in the strategy selector to test a confirmed opening breakout on one-minute or five-minute bars. The [research, trading rules and replay results](docs/opening-range.md) cover both gains and losses. The auction retest remains the initial selection.
 
+**Range rejection · 30m** studies failed breaks of the first half hour. Use **Compare strategies** to see win rate, drawdown, and cost sensitivity on the same history. The [rules and full comparison](docs/range-rejection.md) include negative results and reproduction steps.
+
 ## Reading a setup
 
 1. Choose a symbol and timeframe. Set the estimated round-trip cost including fees and spread. The price strip shows the most recent observation. The signal uses the previous completed bar and confirmed higher-timeframe data.

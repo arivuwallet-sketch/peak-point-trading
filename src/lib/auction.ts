@@ -1,12 +1,14 @@
 import { profile, sessionClock, signedVolume, type FlowBar, type Interval } from "./footprint";
 import { netReward } from "./setup";
 import { openingCandidate, openingRange, type OpeningRange } from "./opening";
+import { rejectionCandidate } from "./rejection";
 
 type Balance = NonNullable<ReturnType<typeof profile>>;
-type Model = "Continuation" | "Return to value" | "Opening range";
-export type Strategy = "auction" | "opening";
+type Model = "Continuation" | "Return to value" | "Opening range" | "Range rejection";
+export type Strategy = "auction" | "opening" | "rejection";
 export type Setup = {
   model: Model;
+  probe?: { extreme: number; bars: 1 | 2 };
   maxRisk?: number;
   dir: 1 | -1;
   edge: number;
@@ -202,6 +204,7 @@ export function openPaper(s: Setup, b: FlowBar, costPct: number): Position | nul
   const risk = s.dir * (b.open - s.stop);
   if (
     risk <= 0 ||
+    (s.model === "Range rejection" && s.dir * (b.open - s.edge) <= 0) ||
     (s.model === "Opening range" &&
       (s.dir * (b.open - s.edge) <= 0 || risk > (s.maxRisk ?? 0))) ||
     (b.open * costPct) / 100 > 0.1 * risk ||
@@ -241,7 +244,9 @@ export function managePaper(
   if (d * (b.close - p.node) < 0 && pressure < 0)
     p.exitNext = p.model === "Opening range"
       ? "Opening break failed with opposing pressure"
-      : "Node failed with opposing pressure";
+      : p.model === "Range rejection"
+        ? "Reclaimed edge lost with opposing pressure"
+        : "Node failed with opposing pressure";
   else if (b.time - p.time + barSeconds >= 30 * 60) p.exitNext = "30-minute time limit";
   return null;
 }
@@ -272,7 +277,8 @@ export function auction(
 ) {
   const seconds = minutes * 60;
   const opening = strategy === "opening";
-  const rangeBars = 15 / minutes;
+  const rejection = strategy === "rejection";
+  const rangeBars = (rejection ? 30 : 15) / minutes;
   const openings: number[] = [];
   const used = new Set<number>();
   let quietSessions = 0;
@@ -307,7 +313,7 @@ export function auction(
     if (r.day !== clock.day) {
       const full = history.length === 390 / minutes && history.every((x) => x.volume > 0) && !block;
       const ref = full ? profile(history) : null;
-      if (full && r.opening) {
+      if (opening && full && r.opening) {
         openings.unshift(r.opening.volume);
         openings.length = Math.min(5, openings.length);
       }
@@ -390,14 +396,14 @@ export function auction(
     r.vwap = pv / volume;
     vwapLine.push({ time: b.time, value: r.vwap });
     history.push(b);
-    if (opening && history.length === rangeBars) {
+    if ((opening || rejection) && history.length === rangeBars) {
       r.opening = openingRange(history, openings);
       if (r.balance && r.opening.ratio != null && r.opening.ratio <= 1) quietSessions++;
     }
-    paused = opening ? r.sessionR <= -2 : r.losses >= 3;
+    paused = opening || rejection ? r.sessionR <= -2 : r.losses >= 3;
     if (paused) {
       r.state = "Session locked";
-      r.why = opening
+      r.why = opening || rejection
         ? "Realized session loss reached 2R. No more entries this session."
         : "Three net losses. No more entries this session.";
     } else if (position) {
@@ -406,7 +412,12 @@ export function auction(
         ? position.exitNext + ". Exit at next open."
         : "Monitor the next close for opposing pressure through the setup level.";
     } else if (!r.balance) r.why = "Need one complete prior session with volume.";
-    else if (opening) {
+    else if (rejection) {
+      if (clock.minute + minutes >= 870) {
+        r.state = "Entry window closed";
+        r.why = "No new range rejections from 14:30 ET.";
+      } else pending = rejectionCandidate(history, r, rangeBars, used, tick, costPct);
+    } else if (opening) {
       if (clock.minute + minutes >= 660) {
         r.state = "Entry window closed";
         r.why = "No new opening-range trades from 11:00 ET.";

@@ -16,13 +16,13 @@ const minutes = Number(step),
   tick = Number(increment);
 if (
   !path ||
-  !["auction", "opening"].includes(strategy) ||
+  !["auction", "opening", "rejection"].includes(strategy) ||
   (split && (!/^\d{4}-\d{2}-\d{2}$/.test(split) || !Number.isFinite(Date.parse(split)) ||
     new Date(split).toISOString().slice(0, 10) !== split)) ||
   ![1, 5].includes(minutes) ||
   !(costPct >= 0 && costPct < 100 && tick >= 0 && Number.isFinite(tick))
 )
-  throw Error("Usage: node scripts/auction-replay.mjs NQ_1m.csv 5 0.05 0.25 [auction|opening] [YYYY-MM-DD]");
+  throw Error("Usage: node scripts/auction-replay.mjs NQ_1m.csv 5 0.05 0.25 [auction|opening|rejection] [YYYY-MM-DD]");
 const csv = readFileSync(path, "utf8").trim();
 const prints = csv.startsWith("time,price,size,aggressor");
 const bars = prints ? parsePrints(csv, minutes) : minuteBars(csv, minutes);
@@ -51,6 +51,7 @@ console.log(
         later: stats(r.closed.filter((t) => sessionClock(t.time).day >= split)),
       }),
       opening: stats(r.closed.filter((t) => t.model === "Opening range")),
+      rejection: stats(r.closed.filter((t) => t.model === "Range rejection")),
       quietSessions: r.quietSessions,
       continuation: stats(r.closed.filter((t) => t.model === "Continuation")),
       reversion: stats(r.closed.filter((t) => t.model === "Return to value")),

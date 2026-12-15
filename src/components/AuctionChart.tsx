@@ -120,7 +120,7 @@ export function AuctionChart({ bars, book }: { bars: FlowBar[]; book: Auction })
       className="h-[390px] w-full sm:h-[500px]"
       role="img"
       aria-label={
-        book.strategy === "opening"
+        book.strategy !== "auction"
           ? "Opening range with session VWAP and simulated trades"
           : "Auction chart with session VWAP, prior value area and simulated trades"
       }
