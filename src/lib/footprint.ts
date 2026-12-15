@@ -138,10 +138,17 @@ export function sessionClock(time: number) {
 }
 
 export function minuteBars(csv: string, minutes: Interval) {
+  return readMinutes(csv, minutes).bars;
+}
+
+// An explicit policy for whole-unit stock/futures samples, never applied to
+// signed prints or to feeds where fractional volume may be normal.
+export function readMinutes(csv: string, minutes: Interval, wholeUnits = false) {
   const lines = csv.trim().split(/\r?\n/);
   if (lines.shift() !== "datetime,open,high,low,close,volume")
     throw Error("Expected minute OHLCV or signed prints.");
-  let last = 0,
+  let quarantined = 0,
+    last = 0,
     bucket: FlowBar | undefined,
     n = 0;
   const bars: FlowBar[] = [];
@@ -155,14 +162,19 @@ export function minuteBars(csv: string, minutes: Interval) {
       !Number.isFinite(time) ||
       time % 60 ||
       nums.length !== 5 ||
-      !nums.map(Number).every(Number.isFinite) ||
-      low <= 0 ||
-      high < Math.max(open, close) ||
-      low > Math.min(open, close) ||
-      volume < 0
+      nums.some((v) => !v.trim() || !Number.isFinite(Number(v)))
     )
       throw Error("Invalid or unordered minute at " + date);
     last = time;
+    const invalid =
+      low <= 0 || high < Math.max(open, close) || low > Math.min(open, close) || volume < 0;
+    if (wholeUnits && (invalid || !Number.isInteger(volume) || high > 1.04 * low)) {
+      // Never replace a price or compress timestamps. An incomplete group is
+      // omitted, so the regular-session gap check will suspend simulation.
+      quarantined++;
+      continue;
+    }
+    if (invalid) throw Error("Invalid or unordered minute at " + date);
     const start = Math.floor(time / (minutes * 60)) * minutes * 60;
     if (bucket?.time !== start) {
       bucket = { time: start, open, high, low, close, volume };
@@ -177,5 +189,5 @@ export function minuteBars(csv: string, minutes: Interval) {
     if (n === minutes) bars.push(bucket);
   }
   if (!bars.length) throw Error("No complete intervals in file.");
-  return bars;
+  return { bars, quarantined };
 }

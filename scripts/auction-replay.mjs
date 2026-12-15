@@ -9,24 +9,39 @@ registerHooks({
   },
 });
 const { auction, performanceStats } = await import("../src/lib/auction.ts");
-const { parsePrints, minuteBars, sessionClock } = await import("../src/lib/footprint.ts");
-const [, , path, step = "5", fees = "0.05", increment = "0.25", strategy = "auction", split] = process.argv;
+const { parsePrints, readMinutes, sessionClock } = await import("../src/lib/footprint.ts");
+const [path, step = "5", fees = "0.05", increment = "0.25", strategy = "auction", ...args] =
+  process.argv.slice(2);
+const split = args.find((arg) => !arg.startsWith("--"));
+const selective = args.includes("--selective");
+const protect = args.includes("--protect");
+const wholeUnits = args.includes("--whole-units");
 const minutes = Number(step),
   costPct = Number(fees),
   tick = Number(increment);
 if (
   !path ||
+  args.some(
+    (arg) => arg !== split && !["--selective", "--protect", "--whole-units"].includes(arg),
+  ) ||
+  args.filter((arg) => arg === split).length > 1 ||
   !["auction", "opening", "rejection"].includes(strategy) ||
-  (split && (!/^\d{4}-\d{2}-\d{2}$/.test(split) || !Number.isFinite(Date.parse(split)) ||
-    new Date(split).toISOString().slice(0, 10) !== split)) ||
+  (split &&
+    (!/^\d{4}-\d{2}-\d{2}$/.test(split) ||
+      !Number.isFinite(Date.parse(split)) ||
+      new Date(split).toISOString().slice(0, 10) !== split)) ||
   ![1, 5].includes(minutes) ||
   !(costPct >= 0 && costPct < 100 && tick >= 0 && Number.isFinite(tick))
 )
-  throw Error("Usage: node scripts/auction-replay.mjs NQ_1m.csv 5 0.05 0.25 [auction|opening|rejection] [YYYY-MM-DD]");
+  throw Error(
+    "Usage: node scripts/auction-replay.mjs NQ_1m.csv 5 0.05 0.25 [auction|opening|rejection] [YYYY-MM-DD] [--selective] [--protect] [--whole-units]",
+  );
 const csv = readFileSync(path, "utf8").trim();
 const prints = csv.startsWith("time,price,size,aggressor");
-const bars = prints ? parsePrints(csv, minutes) : minuteBars(csv, minutes);
-const r = auction(bars, { minutes, costPct, tick, strategy, forming: false });
+const { bars, quarantined } = prints
+  ? { bars: parsePrints(csv, minutes), quarantined: 0 }
+  : readMinutes(csv, minutes, wholeUnits);
+const r = auction(bars, { minutes, costPct, tick, strategy, forming: false, selective, protect });
 function stats(trades) {
   const { net, dd, ...rest } = performanceStats(trades);
   return { ...rest, netR: net, drawdownR: dd };
@@ -35,10 +50,17 @@ console.log(
   JSON.stringify(
     {
       strategy,
+      selective,
+      protect,
+      filteredSignals: r.filteredSignals,
+      filteredOpens: r.filteredOpens,
+      profitStops: r.closed.filter((t) => t.reason === "Profit stop").length,
       minutes,
       costPct,
       tick,
       prints,
+      wholeUnits: !prints && wholeUnits,
+      quarantined,
       bars: bars.length,
       all: stats(r.closed),
       // Stress the same decisions and fills without changing entry eligibility or daily locks.

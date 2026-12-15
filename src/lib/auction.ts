@@ -2,6 +2,7 @@ import { profile, sessionClock, signedVolume, type FlowBar, type Interval } from
 import { netReward } from "./setup";
 import { openingCandidate, openingRange, type OpeningRange } from "./opening";
 import { rejectionCandidate } from "./rejection";
+import { protectionPrice, screenEntry, screenOpen, winInterval } from "./precision";
 
 type Balance = NonNullable<ReturnType<typeof profile>>;
 type Model = "Continuation" | "Return to value" | "Opening range" | "Range rejection";
@@ -9,6 +10,7 @@ export type Strategy = "auction" | "opening" | "rejection";
 export type Setup = {
   model: Model;
   probe?: { extreme: number; bars: 1 | 2 };
+  screen?: { close: number; relative: number };
   maxRisk?: number;
   dir: 1 | -1;
   edge: number;
@@ -49,6 +51,8 @@ type Options = {
   tick?: number;
   forming?: boolean;
   strategy?: Strategy;
+  selective?: boolean;
+  protect?: boolean;
 };
 const efficiency = (bars: FlowBar[]) => {
   const start = bars[0].open;
@@ -204,9 +208,9 @@ export function openPaper(s: Setup, b: FlowBar, costPct: number): Position | nul
   const risk = s.dir * (b.open - s.stop);
   if (
     risk <= 0 ||
+    screenOpen(s, b.open) !== null ||
     (s.model === "Range rejection" && s.dir * (b.open - s.edge) <= 0) ||
-    (s.model === "Opening range" &&
-      (s.dir * (b.open - s.edge) <= 0 || risk > (s.maxRisk ?? 0))) ||
+    (s.model === "Opening range" && (s.dir * (b.open - s.edge) <= 0 || risk > (s.maxRisk ?? 0))) ||
     (b.open * costPct) / 100 > 0.1 * risk ||
     netReward(b.open, s.stop, s.target, costPct) < 1.3
   )
@@ -221,6 +225,8 @@ export function managePaper(
   confirmed: boolean,
   lastBar: boolean,
   barSeconds = 60,
+  protect = false,
+  tick = 0,
 ): Closed | null {
   const d = p.dir;
   const finish = (exit: number, reason: string): Closed => ({
@@ -234,19 +240,34 @@ export function managePaper(
   if (p.exitNext) return finish(b.open, p.exitNext);
   if (d * (b.open - p.target) >= 0) return finish(p.target, "Target at open");
   if (d * ((d > 0 ? b.low : b.high) - p.stop) <= 0)
-    return finish(p.stop, p.stop === p.entry ? "Entry protection" : "Protective stop");
+    return finish(
+      p.stop,
+      d * (p.stop - p.entry) > 0
+        ? "Profit stop"
+        : p.stop === p.entry
+          ? "Entry protection"
+          : "Protective stop",
+    );
   if (d * ((d > 0 ? b.high : b.low) - p.target) >= 0) return finish(p.target, p.targetBasis);
   if (!confirmed) return null;
   if (lastBar) return finish(b.close, "Session cutoff");
   const pressure = d * signedVolume(b);
-  if (d * (b.close - p.entry) >= p.risk && pressure >= 0.25 * b.volume && b.volume > 0)
-    p.stop = p.entry;
+  if (pressure >= 0.25 * b.volume && b.volume > 0) {
+    const progress = d * (b.close - p.entry);
+    const improved =
+      protect && progress >= 0.75 * p.risk
+        ? protectionPrice(d, p.entry, p.risk, tick, costPct)
+        : null;
+    const next = improved ?? (progress >= p.risk ? p.entry : p.stop);
+    if (d * (next - p.stop) > 0) p.stop = next;
+  }
   if (d * (b.close - p.node) < 0 && pressure < 0)
-    p.exitNext = p.model === "Opening range"
-      ? "Opening break failed with opposing pressure"
-      : p.model === "Range rejection"
-        ? "Reclaimed edge lost with opposing pressure"
-        : "Node failed with opposing pressure";
+    p.exitNext =
+      p.model === "Opening range"
+        ? "Opening break failed with opposing pressure"
+        : p.model === "Range rejection"
+          ? "Reclaimed edge lost with opposing pressure"
+          : "Node failed with opposing pressure";
   else if (b.time - p.time + barSeconds >= 30 * 60) p.exitNext = "30-minute time limit";
   return null;
 }
@@ -269,11 +290,30 @@ function blank(day: string): Reading {
   };
 }
 
+// Comparisons replay the same bars several times. Reuse only the calendar
+// conversion, never the input prices, signals or trade decisions.
+const barClocks = new WeakMap<FlowBar, { time: number; clock: ReturnType<typeof sessionClock> }>();
+function clockFor(bar: FlowBar) {
+  const cached = barClocks.get(bar);
+  if (cached && cached.time === bar.time) return cached.clock;
+  const clock = sessionClock(bar.time);
+  barClocks.set(bar, { time: bar.time, clock });
+  return clock;
+}
+
 // Reconstruct from the visible feed. Never execute a signal in its own bar.
 // Provisional touches are visible separately and excluded from settled stats.
 export function auction(
   bars: FlowBar[],
-  { minutes, costPct, tick = 0, forming = true, strategy = "auction" }: Options,
+  {
+    minutes,
+    costPct,
+    tick = 0,
+    forming = true,
+    strategy = "auction",
+    selective = false,
+    protect = false,
+  }: Options,
 ) {
   const seconds = minutes * 60;
   const opening = strategy === "opening";
@@ -282,6 +322,8 @@ export function auction(
   const openings: number[] = [];
   const used = new Set<number>();
   let quietSessions = 0;
+  let filteredSignals = 0;
+  let filteredOpens = 0;
   const closed: Closed[] = [];
   if (!(
     Number.isFinite(costPct) &&
@@ -307,7 +349,7 @@ export function auction(
   let block = false;
   for (let i = 0; i < bars.length; i++) {
     const b = bars[i],
-      clock = sessionClock(b.time);
+      clock = clockFor(b);
     regular = clock.regular;
     if (!regular) continue;
     if (r.day !== clock.day) {
@@ -352,7 +394,10 @@ export function auction(
       position = openPaper(pending, b, costPct);
       if (!position) {
         skipped++;
-        r.why = "Open rejected. Boundary, stop, cost limit or minimum reward no longer qualifies.";
+        const reason = screenOpen(pending, b.open);
+        if (reason) filteredOpens++;
+        r.state = "Open rejected";
+        r.why = reason ?? "Boundary, stop, cost limit or minimum reward no longer qualifies.";
       }
       pending = null;
     }
@@ -364,6 +409,8 @@ export function auction(
         confirmed,
         clock.minute + minutes >= 960,
         seconds,
+        protect,
+        tick,
       );
       if (exit && !confirmed) preview = exit;
       if (exit && confirmed) {
@@ -403,9 +450,10 @@ export function auction(
     paused = opening || rejection ? r.sessionR <= -2 : r.losses >= 3;
     if (paused) {
       r.state = "Session locked";
-      r.why = opening || rejection
-        ? "Realized session loss reached 2R. No more entries this session."
-        : "Three net losses. No more entries this session.";
+      r.why =
+        opening || rejection
+          ? "Realized session loss reached 2R. No more entries this session."
+          : "Three net losses. No more entries this session.";
     } else if (position) {
       r.state = "Managing position";
       r.why = position.exitNext
@@ -428,10 +476,28 @@ export function auction(
     } else if (history.length < 13 || clock.minute + minutes < 585)
       r.why = "Building the opening range and volume baseline.";
     else pending = candidate(history, r, balances, tick, costPct);
+    if (selective && pending) {
+      const reason = screenEntry(pending, b, r.relative);
+      if (reason) {
+        // Range models spend an attempt only once the signal is queued.
+        used.delete(pending.dir);
+        filteredSignals++;
+        pending = null;
+        r.state = "Entry filtered";
+        r.why = reason;
+      } else {
+        pending.screen = { close: b.close, relative: r.relative };
+        r.why += " Volume and close passed. Reject a gap beyond 0.10R in the trade direction.";
+      }
+    }
   }
   return {
     r,
     strategy,
+    selective,
+    protect,
+    filteredSignals,
+    filteredOpens,
     quietSessions,
     position,
     closed,
@@ -449,8 +515,15 @@ export function auction(
 export type Auction = ReturnType<typeof auction>;
 
 export function performanceStats(trades: Pick<Closed, "net">[]) {
-  let wins = 0, losses = 0, net = 0, peak = 0, dd = 0;
-  let grossProfit = 0, grossLoss = 0, streak = 0, maxLossStreak = 0;
+  let wins = 0,
+    losses = 0,
+    net = 0,
+    peak = 0,
+    dd = 0;
+  let grossProfit = 0,
+    grossLoss = 0,
+    streak = 0,
+    maxLossStreak = 0;
   for (const { net: result } of trades) {
     if (result > 0) {
       wins++;
@@ -468,9 +541,18 @@ export function performanceStats(trades: Pick<Closed, "net">[]) {
   }
   const count = trades.length;
   return {
-    count, wins, losses, flat: count - wins - losses, net, dd, maxLossStreak,
+    count,
+    wins,
+    losses,
+    flat: count - wins - losses,
+    net,
+    dd,
+    maxLossStreak,
     winPct: count ? (100 * wins) / count : null,
     meanR: count ? net / count : null,
+    meanWinR: wins ? grossProfit / wins : null,
+    meanLossR: losses ? -grossLoss / losses : null,
+    winInterval: winInterval(wins, count),
     profitFactor: grossLoss ? grossProfit / grossLoss : null,
   };
 }

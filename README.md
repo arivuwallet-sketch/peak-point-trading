@@ -10,6 +10,8 @@ Choose **Opening range · 15m** in the strategy selector to test a confirmed ope
 
 **Range rejection · 30m** studies failed breaks of the first half hour. Use **Compare strategies** to see win rate, drawdown, and cost sensitivity on the same history. The [rules and full comparison](docs/range-rejection.md) include negative results and reproduction steps.
 
+Use **Selective entries** and **Earlier profit stop** to test stricter confirmation and a faster stop adjustment independently. Both start off. The [ten-instrument study and full CSV](docs/precision-study.md) show a higher share of wins alongside negative average returns. **Compare strategies** includes the original settings for comparison.
+
 ## Reading a setup
 
 1. Choose a symbol and timeframe. Set the estimated round-trip cost including fees and spread. The price strip shows the most recent observation. The signal uses the previous completed bar and confirmed higher-timeframe data.
