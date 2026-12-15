@@ -8,43 +8,50 @@ registerHooks({
     return next(name, context);
   },
 });
-const { auction } = await import("../src/lib/auction.ts");
-const { parsePrints, minuteBars } = await import("../src/lib/footprint.ts");
-const [, , path, step = "5", fees = "0.05", increment = "0.25"] = process.argv;
+const { auction, performanceStats } = await import("../src/lib/auction.ts");
+const { parsePrints, minuteBars, sessionClock } = await import("../src/lib/footprint.ts");
+const [, , path, step = "5", fees = "0.05", increment = "0.25", strategy = "auction", split] = process.argv;
 const minutes = Number(step),
   costPct = Number(fees),
   tick = Number(increment);
 if (
   !path ||
+  !["auction", "opening"].includes(strategy) ||
+  (split && (!/^\d{4}-\d{2}-\d{2}$/.test(split) || !Number.isFinite(Date.parse(split)) ||
+    new Date(split).toISOString().slice(0, 10) !== split)) ||
   ![1, 5].includes(minutes) ||
   !(costPct >= 0 && costPct < 100 && tick >= 0 && Number.isFinite(tick))
 )
-  throw Error("Usage: node scripts/auction-replay.mjs NQ_1m.csv 5 0.05 0.25");
+  throw Error("Usage: node scripts/auction-replay.mjs NQ_1m.csv 5 0.05 0.25 [auction|opening] [YYYY-MM-DD]");
 const csv = readFileSync(path, "utf8").trim();
 const prints = csv.startsWith("time,price,size,aggressor");
 const bars = prints ? parsePrints(csv, minutes) : minuteBars(csv, minutes);
-const r = auction(bars, { minutes, costPct, tick, forming: false });
+const r = auction(bars, { minutes, costPct, tick, strategy, forming: false });
 function stats(trades) {
-  const count = trades.length,
-    wins = trades.filter((x) => x.net > 0).length,
-    net = trades.reduce((s, t) => s + t.net, 0);
-  return {
-    count,
-    wins,
-    winPct: count ? (100 * wins) / count : null,
-    netR: net,
-    meanR: count ? net / count : null,
-  };
+  const { net, dd, ...rest } = performanceStats(trades);
+  return { ...rest, netR: net, drawdownR: dd };
 }
 console.log(
   JSON.stringify(
     {
+      strategy,
       minutes,
       costPct,
       tick,
       prints,
       bars: bars.length,
       all: stats(r.closed),
+      // Stress the same decisions and fills without changing entry eligibility or daily locks.
+      sameFillsDoubleCost: stats(
+        r.closed.map((t) => ({ net: t.net - (t.entry * costPct) / 100 / t.risk })),
+      ),
+      ...(split && {
+        splitET: split,
+        earlier: stats(r.closed.filter((t) => sessionClock(t.time).day < split)),
+        later: stats(r.closed.filter((t) => sessionClock(t.time).day >= split)),
+      }),
+      opening: stats(r.closed.filter((t) => t.model === "Opening range")),
+      quietSessions: r.quietSessions,
       continuation: stats(r.closed.filter((t) => t.model === "Continuation")),
       reversion: stats(r.closed.filter((t) => t.model === "Return to value")),
       drawdownR: r.dd,

@@ -6,6 +6,8 @@ ChartSage analyzes price history and simulates entries and exits for stocks, com
 
 Select **Nasdaq futures · 5m** to open the paper simulator, or choose **Auction scalper** to use the selected instrument. **Replay NQ sample** runs the pinned historical example in your browser. The separate [auction guide and test results](docs/auction.md) explain the differences between signed trade prints and estimates from candles. The tests showed mixed returns, especially on the one-minute interval. The original chart mode remains the default.
 
+Choose **Opening range · 15m** in the strategy selector to test a confirmed opening breakout on one-minute or five-minute bars. The [research, trading rules and replay results](docs/opening-range.md) cover both gains and losses. The auction retest remains the initial selection.
+
 ## Reading a setup
 
 1. Choose a symbol and timeframe. Set the estimated round-trip cost including fees and spread. The price strip shows the most recent observation. The signal uses the previous completed bar and confirmed higher-timeframe data.

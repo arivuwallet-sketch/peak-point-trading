@@ -1,10 +1,13 @@
 import { profile, sessionClock, signedVolume, type FlowBar, type Interval } from "./footprint";
 import { netReward } from "./setup";
+import { openingCandidate, openingRange, type OpeningRange } from "./opening";
 
 type Balance = NonNullable<ReturnType<typeof profile>>;
-type Model = "Continuation" | "Return to value";
-type Setup = {
+type Model = "Continuation" | "Return to value" | "Opening range";
+export type Strategy = "auction" | "opening";
+export type Setup = {
   model: Model;
+  maxRisk?: number;
   dir: 1 | -1;
   edge: number;
   node: number;
@@ -24,6 +27,8 @@ export type Position = Setup & {
 };
 export type Closed = Position & { exit: number; end: number; reason: string; net: number };
 export type Reading = {
+  opening: OpeningRange | null;
+  sessionR: number;
   balance: Balance | null;
   vwap: number | null;
   delta: number;
@@ -36,7 +41,13 @@ export type Reading = {
   day: string;
   bar: FlowBar | null;
 };
-type Options = { minutes: Interval; costPct: number; tick?: number; forming?: boolean };
+type Options = {
+  minutes: Interval;
+  costPct: number;
+  tick?: number;
+  forming?: boolean;
+  strategy?: Strategy;
+};
 const efficiency = (bars: FlowBar[]) => {
   const start = bars[0].open;
   const distance = bars.reduce(
@@ -191,6 +202,8 @@ export function openPaper(s: Setup, b: FlowBar, costPct: number): Position | nul
   const risk = s.dir * (b.open - s.stop);
   if (
     risk <= 0 ||
+    (s.model === "Opening range" &&
+      (s.dir * (b.open - s.edge) <= 0 || risk > (s.maxRisk ?? 0))) ||
     (b.open * costPct) / 100 > 0.1 * risk ||
     netReward(b.open, s.stop, s.target, costPct) < 1.3
   )
@@ -225,7 +238,10 @@ export function managePaper(
   const pressure = d * signedVolume(b);
   if (d * (b.close - p.entry) >= p.risk && pressure >= 0.25 * b.volume && b.volume > 0)
     p.stop = p.entry;
-  if (d * (b.close - p.node) < 0 && pressure < 0) p.exitNext = "Node failed with opposing pressure";
+  if (d * (b.close - p.node) < 0 && pressure < 0)
+    p.exitNext = p.model === "Opening range"
+      ? "Opening break failed with opposing pressure"
+      : "Node failed with opposing pressure";
   else if (b.time - p.time + barSeconds >= 30 * 60) p.exitNext = "30-minute time limit";
   return null;
 }
@@ -233,6 +249,8 @@ export function managePaper(
 function blank(day: string): Reading {
   return {
     day,
+    opening: null,
+    sessionR: 0,
     balance: null,
     vwap: null,
     delta: 0,
@@ -248,8 +266,16 @@ function blank(day: string): Reading {
 
 // Reconstruct from the visible feed. Never execute a signal in its own bar.
 // Provisional touches are visible separately and excluded from settled stats.
-export function auction(bars: FlowBar[], { minutes, costPct, tick = 0, forming = true }: Options) {
+export function auction(
+  bars: FlowBar[],
+  { minutes, costPct, tick = 0, forming = true, strategy = "auction" }: Options,
+) {
   const seconds = minutes * 60;
+  const opening = strategy === "opening";
+  const rangeBars = 15 / minutes;
+  const openings: number[] = [];
+  const used = new Set<number>();
+  let quietSessions = 0;
   const closed: Closed[] = [];
   if (!(
     Number.isFinite(costPct) &&
@@ -281,6 +307,11 @@ export function auction(bars: FlowBar[], { minutes, costPct, tick = 0, forming =
     if (r.day !== clock.day) {
       const full = history.length === 390 / minutes && history.every((x) => x.volume > 0) && !block;
       const ref = full ? profile(history) : null;
+      if (full && r.opening) {
+        openings.unshift(r.opening.volume);
+        openings.length = Math.min(5, openings.length);
+      }
+      used.clear();
       if (ref) {
         balances.unshift(ref);
         balances.length = Math.min(5, balances.length);
@@ -315,7 +346,7 @@ export function auction(bars: FlowBar[], { minutes, costPct, tick = 0, forming =
       position = openPaper(pending, b, costPct);
       if (!position) {
         skipped++;
-        r.why = "Open rejected. Stop, cost limit or minimum reward no longer qualifies.";
+        r.why = "Open rejected. Boundary, stop, cost limit or minimum reward no longer qualifies.";
       }
       pending = null;
     }
@@ -331,6 +362,7 @@ export function auction(bars: FlowBar[], { minutes, costPct, tick = 0, forming =
       if (exit && !confirmed) preview = exit;
       if (exit && confirmed) {
         closed.push(exit);
+        r.sessionR += exit.net;
         if (exit.net < 0) r.losses++;
         position = null;
       }
@@ -339,7 +371,7 @@ export function auction(bars: FlowBar[], { minutes, costPct, tick = 0, forming =
       if (position)
         r.why = preview
           ? "Waiting for the bar to close."
-          : "Watching for a stop, target or opposing pressure through the node.";
+          : "Watching for a stop, target or opposing pressure through the setup level.";
       break;
     }
     r.bar = b;
@@ -358,34 +390,38 @@ export function auction(bars: FlowBar[], { minutes, costPct, tick = 0, forming =
     r.vwap = pv / volume;
     vwapLine.push({ time: b.time, value: r.vwap });
     history.push(b);
-    paused = r.losses >= 3;
+    if (opening && history.length === rangeBars) {
+      r.opening = openingRange(history, openings);
+      if (r.balance && r.opening.ratio != null && r.opening.ratio <= 1) quietSessions++;
+    }
+    paused = opening ? r.sessionR <= -2 : r.losses >= 3;
     if (paused) {
       r.state = "Session locked";
-      r.why = "Three net losses. No more entries this session.";
+      r.why = opening
+        ? "Realized session loss reached 2R. No more entries this session."
+        : "Three net losses. No more entries this session.";
     } else if (position) {
       r.state = "Managing position";
       r.why = position.exitNext
         ? position.exitNext + ". Exit at next open."
-        : "Protect the stop and monitor the next close for a failed retest.";
+        : "Monitor the next close for opposing pressure through the setup level.";
     } else if (!r.balance) r.why = "Need one complete prior session with volume.";
-    else if (clock.minute + minutes >= 945) {
+    else if (opening) {
+      if (clock.minute + minutes >= 660) {
+        r.state = "Entry window closed";
+        r.why = "No new opening-range trades from 11:00 ET.";
+      } else pending = openingCandidate(history, r, rangeBars, used, tick, costPct);
+    } else if (clock.minute + minutes >= 945) {
       r.state = "Closing window";
       r.why = "No entries from 15:45 New York time.";
     } else if (history.length < 13 || clock.minute + minutes < 585)
       r.why = "Building the opening range and volume baseline.";
     else pending = candidate(history, r, balances, tick, costPct);
   }
-  const wins = closed.filter((t) => t.net > 0).length;
-  let net = 0,
-    peak = 0,
-    dd = 0;
-  for (const t of closed) {
-    net += t.net;
-    peak = Math.max(peak, net);
-    dd = Math.max(dd, peak - net);
-  }
   return {
     r,
+    strategy,
+    quietSessions,
     position,
     closed,
     preview,
@@ -395,10 +431,35 @@ export function auction(bars: FlowBar[], { minutes, costPct, tick = 0, forming =
     vwapLine,
     skipped,
     incomplete,
-    wins,
-    net,
-    dd,
+    ...performanceStats(closed),
   };
 }
 
 export type Auction = ReturnType<typeof auction>;
+
+export function performanceStats(trades: Pick<Closed, "net">[]) {
+  let wins = 0, losses = 0, net = 0, peak = 0, dd = 0;
+  let grossProfit = 0, grossLoss = 0, streak = 0, maxLossStreak = 0;
+  for (const { net: result } of trades) {
+    if (result > 0) {
+      wins++;
+      grossProfit += result;
+    }
+    if (result < 0) {
+      losses++;
+      grossLoss -= result;
+    }
+    streak = result < 0 ? streak + 1 : 0;
+    maxLossStreak = Math.max(maxLossStreak, streak);
+    net += result;
+    peak = Math.max(peak, net);
+    dd = Math.max(dd, peak - net);
+  }
+  const count = trades.length;
+  return {
+    count, wins, losses, flat: count - wins - losses, net, dd, maxLossStreak,
+    winPct: count ? (100 * wins) / count : null,
+    meanR: count ? net / count : null,
+    profitFactor: grossLoss ? grossProfit / grossLoss : null,
+  };
+}

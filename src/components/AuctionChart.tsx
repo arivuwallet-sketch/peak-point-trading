@@ -59,10 +59,16 @@ export function AuctionChart({ bars, book }: { bars: FlowBar[]; book: Auction })
           lineStyle: solid ? LW.LineStyle.Solid : LW.LineStyle.Dashed,
           axisLabelVisible: true,
         });
-      const { balance, node } = book.r;
+      const { balance, node, opening } = book.r;
+      if (opening) {
+        level(opening.high, "OR high", T.trail);
+        level(opening.low, "OR low", T.trail);
+      }
       if (balance) {
-        level(balance.high, "VAH", T.text);
-        level(balance.low, "VAL", T.text);
+        if (book.strategy === "auction") {
+          level(balance.high, "VAH", T.text);
+          level(balance.low, "VAL", T.text);
+        }
         level(balance.poc, "POC", "#eab308");
       }
       const p = book.position;
@@ -71,7 +77,7 @@ export function AuctionChart({ bars, book }: { bars: FlowBar[]; book: Auction })
         level(p.stop, "STOP", T.stop, true);
         level(p.target, "TP", T.tp, true);
       }
-      if ((p?.node ?? node) != null) level((p?.node ?? node)!, "LVN", T.trail);
+      if (!opening && (p?.node ?? node) != null) level((p?.node ?? node)!, "LVN", T.trail);
       const markers = book.closed.flatMap((t) => [
         {
           time: t.time as Time,
@@ -113,7 +119,11 @@ export function AuctionChart({ bars, book }: { bars: FlowBar[]; book: Auction })
       ref={el}
       className="h-[390px] w-full sm:h-[500px]"
       role="img"
-      aria-label="Auction chart with session VWAP, prior value area and simulated trades"
+      aria-label={
+        book.strategy === "opening"
+          ? "Opening range with session VWAP and simulated trades"
+          : "Auction chart with session VWAP, prior value area and simulated trades"
+      }
     />
   );
 }
