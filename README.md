@@ -2,6 +2,10 @@
 
 ChartSage analyzes price history and simulates entries and exits for stocks, commodities, forex and crypto. It does not execute orders. [Read the historical comparison and limitations](docs/replay.md) before using the signals.
 
+## Wave study
+
+The main chart now compares the 34-period Wave with momentum and volatility bands. In **Auction scalper**, choose **Wave · book study** for a separate paper replay with annotated triggers, a manual event window and cash risk sizing. The [book guide and audit](docs/book-study.md) document all three sources and [48 historical runs](docs/book-results.csv). The new rules lost money overall and remain optional.
+
 ## Intraday auction scalper
 
 Select **Nasdaq futures · 5m** to open the paper simulator, or choose **Auction scalper** to use the selected instrument. **Replay NQ sample** runs the pinned historical example in your browser. The separate [auction guide and test results](docs/auction.md) explain the differences between signed trade prints and estimates from candles. The tests showed mixed returns, especially on the one-minute interval. The original chart mode remains the default.

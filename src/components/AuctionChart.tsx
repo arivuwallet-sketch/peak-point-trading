@@ -50,6 +50,23 @@ export function AuctionChart({ bars, book }: { bars: FlowBar[]; book: Auction })
           return value == null ? { time: b.time as Time } : { time: b.time as Time, value };
         }),
       );
+      if (book.strategy === "books") {
+        for (const key of ["low", "mid", "high"] as const) {
+          const line = chart.addSeries(LW.LineSeries, {
+            color: key === "mid" ? T.trail : T.text,
+            lineWidth: 1,
+            lastValueVisible: false,
+            priceLineVisible: false,
+          });
+          const points = new Map(book.waveLine.map((x) => [x.time, x[key]]));
+          line.setData(
+            bars.map((b) => {
+              const v = points.get(b.time);
+              return v == null ? { time: b.time as Time } : { time: b.time as Time, value: v };
+            }),
+          );
+        }
+      }
       const level = (price: number, title: string, color: string, solid = false) =>
         series.createPriceLine({
           price,
@@ -64,7 +81,7 @@ export function AuctionChart({ bars, book }: { bars: FlowBar[]; book: Auction })
         level(opening.high, "OR high", T.trail);
         level(opening.low, "OR low", T.trail);
       }
-      if (balance) {
+      if (balance && book.strategy !== "books") {
         if (book.strategy === "auction") {
           level(balance.high, "VAH", T.text);
           level(balance.low, "VAL", T.text);
@@ -77,7 +94,8 @@ export function AuctionChart({ bars, book }: { bars: FlowBar[]; book: Auction })
         level(p.stop, "STOP", T.stop, true);
         level(p.target, "TP", T.tp, true);
       }
-      if (!opening && (p?.node ?? node) != null) level((p?.node ?? node)!, "LVN", T.trail);
+      if (!opening && (p?.node ?? node) != null)
+        level((p?.node ?? node)!, book.strategy === "books" ? "Trigger" : "LVN", T.trail);
       const markers = book.closed.flatMap((t) => [
         {
           time: t.time as Time,
@@ -120,9 +138,11 @@ export function AuctionChart({ bars, book }: { bars: FlowBar[]; book: Auction })
       className="h-[390px] w-full sm:h-[500px]"
       role="img"
       aria-label={
-        book.strategy !== "auction"
-          ? "Opening range with session VWAP and simulated trades"
-          : "Auction chart with session VWAP, prior value area and simulated trades"
+        book.strategy === "books"
+          ? "34-period Wave with simulated entries, stops and targets"
+          : book.strategy !== "auction"
+            ? "Opening range with session VWAP and simulated trades"
+            : "Auction chart with session VWAP, prior value area and simulated trades"
       }
     />
   );

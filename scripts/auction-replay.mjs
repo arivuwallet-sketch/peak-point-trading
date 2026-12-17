@@ -25,7 +25,7 @@ if (
     (arg) => arg !== split && !["--selective", "--protect", "--whole-units"].includes(arg),
   ) ||
   args.filter((arg) => arg === split).length > 1 ||
-  !["auction", "opening", "rejection"].includes(strategy) ||
+  !["auction", "opening", "rejection", "books"].includes(strategy) ||
   (split &&
     (!/^\d{4}-\d{2}-\d{2}$/.test(split) ||
       !Number.isFinite(Date.parse(split)) ||
@@ -34,7 +34,7 @@ if (
   !(costPct >= 0 && costPct < 100 && tick >= 0 && Number.isFinite(tick))
 )
   throw Error(
-    "Usage: node scripts/auction-replay.mjs NQ_1m.csv 5 0.05 0.25 [auction|opening|rejection] [YYYY-MM-DD] [--selective] [--protect] [--whole-units]",
+    "Usage: node scripts/auction-replay.mjs NQ_1m.csv 5 0.05 0.25 [auction|opening|rejection|books] [YYYY-MM-DD] [--selective] [--protect] [--whole-units]",
   );
 const csv = readFileSync(path, "utf8").trim();
 const prints = csv.startsWith("time,price,size,aggressor");
@@ -71,6 +71,10 @@ console.log(
         splitET: split,
         earlier: stats(r.closed.filter((t) => sessionClock(t.time).day < split)),
         later: stats(r.closed.filter((t) => sessionClock(t.time).day >= split)),
+      }),
+      ...(strategy === "books" && {
+        pullback: stats(r.closed.filter((t) => t.model === "Wave pullback")),
+        buildup: stats(r.closed.filter((t) => t.model === "Buildup break")),
       }),
       opening: stats(r.closed.filter((t) => t.model === "Opening range")),
       rejection: stats(r.closed.filter((t) => t.model === "Range rejection")),

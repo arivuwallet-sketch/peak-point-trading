@@ -79,12 +79,13 @@ export function stochRsi(c: number[], rsiP = 14, stochP = 14, kP = 3, dP = 3) {
     raw.push(hi === lo ? 50 : (100 * (r[i] - lo)) / (hi - lo));
   }
   // Smooth only full valid windows; zero-padding warm-up values biases early signals.
-  const smooth = (values: number[], period: number) => values.map((_, i) => {
-    const window = values.slice(Math.max(0, i - period + 1), i + 1);
-    return window.length === period && window.every(Number.isFinite)
-      ? window.reduce((sum, value) => sum + value, 0) / period
-      : NaN;
-  });
+  const smooth = (values: number[], period: number) =>
+    values.map((_, i) => {
+      const window = values.slice(Math.max(0, i - period + 1), i + 1);
+      return window.length === period && window.every(Number.isFinite)
+        ? window.reduce((sum, value) => sum + value, 0) / period
+        : NaN;
+    });
   const k = smooth(raw, kP);
   const d = smooth(k, dP);
   return { k, d };
@@ -188,6 +189,7 @@ export function adx(cs: Candle[], p = 14) {
     x + ndi[i] === 0 ? 0 : (100 * Math.abs(x - ndi[i])) / (x + ndi[i]),
   );
   const firstValid = dx.findIndex((x) => !Number.isNaN(x));
+  if (firstValid < 0) return { adx: dx.map(() => NaN), pdi, ndi };
   const adxTail = wilder(dx.slice(firstValid), p);
   const adxv = [...Array(firstValid).fill(NaN), ...adxTail];
   return { adx: adxv, pdi, ndi };

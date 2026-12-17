@@ -4,11 +4,20 @@ import { openingCandidate, openingRange, type OpeningRange } from "./opening";
 import { rejectionCandidate } from "./rejection";
 import { protectionPrice, screenEntry, screenOpen, winInterval } from "./precision";
 
+import { bookDecision, bookExit, bookFrames, type BookFrame } from "./bookStudy";
+
 type Balance = NonNullable<ReturnType<typeof profile>>;
-type Model = "Continuation" | "Return to value" | "Opening range" | "Range rejection";
-export type Strategy = "auction" | "opening" | "rejection";
+type Model =
+  | "Continuation"
+  | "Return to value"
+  | "Opening range"
+  | "Range rejection"
+  | "Wave pullback"
+  | "Buildup break";
+export type Strategy = "auction" | "opening" | "rejection" | "books";
 export type Setup = {
   model: Model;
+  thesis?: string;
   probe?: { extreme: number; bars: 1 | 2 };
   screen?: { close: number; relative: number };
   maxRisk?: number;
@@ -31,6 +40,7 @@ export type Position = Setup & {
 };
 export type Closed = Position & { exit: number; end: number; reason: string; net: number };
 export type Reading = {
+  frame?: BookFrame | null | undefined;
   opening: OpeningRange | null;
   sessionR: number;
   balance: Balance | null;
@@ -53,6 +63,7 @@ type Options = {
   strategy?: Strategy;
   selective?: boolean;
   protect?: boolean;
+  eventTime?: number | undefined;
 };
 const efficiency = (bars: FlowBar[]) => {
   const start = bars[0].open;
@@ -204,10 +215,13 @@ function candidate(
   };
 }
 
+const isBook = (s: Setup) => s.model === "Wave pullback" || s.model === "Buildup break";
+
 export function openPaper(s: Setup, b: FlowBar, costPct: number): Position | null {
   const risk = s.dir * (b.open - s.stop);
   if (
     risk <= 0 ||
+    (isBook(s) && (s.dir * (b.open - s.edge) <= 0 || risk > (s.maxRisk ?? 0))) ||
     screenOpen(s, b.open) !== null ||
     (s.model === "Range rejection" && s.dir * (b.open - s.edge) <= 0) ||
     (s.model === "Opening range" && (s.dir * (b.open - s.edge) <= 0 || risk > (s.maxRisk ?? 0))) ||
@@ -261,7 +275,7 @@ export function managePaper(
     const next = improved ?? (progress >= p.risk ? p.entry : p.stop);
     if (d * (next - p.stop) > 0) p.stop = next;
   }
-  if (d * (b.close - p.node) < 0 && pressure < 0)
+  if (!isBook(p) && d * (b.close - p.node) < 0 && pressure < 0)
     p.exitNext =
       p.model === "Opening range"
         ? "Opening break failed with opposing pressure"
@@ -313,9 +327,13 @@ export function auction(
     strategy = "auction",
     selective = false,
     protect = false,
+    eventTime,
   }: Options,
 ) {
   const seconds = minutes * 60;
+  const books = strategy === "books";
+  let frames: (BookFrame | null)[] = [];
+  const waveLine: { time: number; low: number; mid: number; high: number }[] = [];
   const opening = strategy === "opening";
   const rejection = strategy === "rejection";
   const rangeBars = (rejection ? 30 : 15) / minutes;
@@ -325,6 +343,7 @@ export function auction(
   let filteredSignals = 0;
   let filteredOpens = 0;
   const closed: Closed[] = [];
+  if (eventTime != null && !Number.isFinite(eventTime)) throw Error("Invalid event time.");
   if (!(
     Number.isFinite(costPct) &&
     costPct >= 0 &&
@@ -366,6 +385,14 @@ export function auction(
       }
       if (position) incomplete++;
       r = blank(clock.day);
+      if (books) {
+        // Aligned rolling arrays. Only read a frame after its bar closes.
+        frames = bookFrames(
+          bars
+            .slice(i, i + 390 / minutes)
+            .filter((x) => x.time < b.time + (960 - clock.minute) * 60),
+        );
+      }
       r.balance = ref;
       position = null;
       pending = null;
@@ -379,16 +406,25 @@ export function auction(
     if (
       clock.minute !== 570 + history.length * minutes ||
       b.time % seconds !== 0 ||
-      (confirmed && !(b.volume > 0))
+      (confirmed && !books && !(b.volume > 0))
     )
       block = true;
     if (block) {
       if (position) incomplete++;
       position = null;
       pending = null;
-      r.why = "Incomplete session or missing volume. Simulation paused until a clean session.";
+      r.why = books
+        ? "Incomplete session. Waiting for a clean New York open."
+        : "Incomplete session or missing volume. Simulation paused until a clean session.";
       r.state = "Data gap";
       continue;
+    }
+    if (confirmed && books) {
+      r.frame = frames[history.length] ?? null;
+      if (r.frame) {
+        const { low, mid, high } = r.frame;
+        waveLine.push({ time: b.time, low, mid, high });
+      }
     }
     if (pending) {
       position = openPaper(pending, b, costPct);
@@ -412,6 +448,8 @@ export function auction(
         protect,
         tick,
       );
+      if (books && confirmed && !exit && !position.exitNext)
+        position.exitNext = bookExit(position, b.close, r.frame ?? null);
       if (exit && !confirmed) preview = exit;
       if (exit && confirmed) {
         closed.push(exit);
@@ -424,7 +462,11 @@ export function auction(
       if (position)
         r.why = preview
           ? "Waiting for the bar to close."
-          : "Watching for a stop, target or opposing pressure through the setup level.";
+          : position.exitNext
+            ? position.exitNext + ". Exit at next open."
+            : books
+              ? "Watching stop and target. A confirmed failure exits at the next open."
+              : "Watching for a stop, target or opposing pressure through the setup level.";
       break;
     }
     r.bar = b;
@@ -435,30 +477,54 @@ export function auction(
       .slice(-20)
       .map((c) => c.volume)
       .sort((x, y) => x - y);
-    r.relative = vols.length ? b.volume / vols[Math.floor(vols.length / 2)] : 0;
+    r.relative =
+      vols.length && vols[Math.floor(vols.length / 2)] > 0
+        ? b.volume / vols[Math.floor(vols.length / 2)]
+        : 0;
     pv += b.levels
       ? (b.buyValue ?? 0) + (b.sellValue ?? 0)
       : (b.volume * (b.high + b.low + b.close)) / 3;
     volume += b.volume;
-    r.vwap = pv / volume;
-    vwapLine.push({ time: b.time, value: r.vwap });
+    r.vwap = volume > 0 ? pv / volume : null;
+    if (r.vwap !== null) vwapLine.push({ time: b.time, value: r.vwap });
     history.push(b);
     if ((opening || rejection) && history.length === rangeBars) {
       r.opening = openingRange(history, openings);
       if (r.balance && r.opening.ratio != null && r.opening.ratio <= 1) quietSessions++;
     }
-    paused = opening || rejection ? r.sessionR <= -2 : r.losses >= 3;
+    paused = opening || rejection || books ? r.sessionR <= -2 : r.losses >= 3;
     if (paused) {
       r.state = "Session locked";
       r.why =
-        opening || rejection
+        opening || rejection || books
           ? "Realized session loss reached 2R. No more entries this session."
           : "Three net losses. No more entries this session.";
     } else if (position) {
       r.state = "Managing position";
       r.why = position.exitNext
         ? position.exitNext + ". Exit at next open."
-        : "Monitor the next close for opposing pressure through the setup level.";
+        : books
+          ? "Exit next open on a close through the trigger or loss of the 20-bar mean with opposing MACD."
+          : "Monitor the next close for opposing pressure through the setup level.";
+    } else if (books) {
+      r.state = "Waiting";
+      if (clock.minute + minutes >= 945) {
+        r.state = "Closing window";
+        r.why = "No entries from 15:45 New York time.";
+      } else if (eventTime != null && Math.abs(b.time + seconds - eventTime) <= 15 * 60) {
+        r.state = "Event window";
+        r.why = "Next open is within 15 minutes of the marked release. No new positions.";
+      } else {
+        const decision = bookDecision(history, r.frame ?? null, costPct, tick);
+        r.node = decision.level;
+        r.why = decision.why;
+        pending = decision.setup;
+        if (pending) {
+          r.state = pending.model;
+          pending.relative = r.relative;
+          pending.pressure = b.volume > 0 ? (pending.dir * r.delta) / b.volume : 0;
+        }
+      }
     } else if (!r.balance) r.why = "Need one complete prior session with volume.";
     else if (rejection) {
       if (clock.minute + minutes >= 870) {
@@ -505,6 +571,7 @@ export function auction(
     pending,
     regular,
     paused,
+    waveLine,
     vwapLine,
     skipped,
     incomplete,

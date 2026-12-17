@@ -10,6 +10,7 @@ import { usePaper, type Paper } from "@/hooks/use-paper";
 import { PaperMonitor } from "@/components/PaperMonitor";
 import { cn } from "@/lib/utils";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { BookContext } from "@/components/BookPanel";
 import { PlaybookPanel } from "@/components/PlaybookPanel";
 import { TrackRecord } from "@/components/TrackRecord";
 import { RiskCalculator } from "@/components/RiskCalculator";
@@ -509,6 +510,9 @@ function Index() {
           </aside>
           {analysis && (
             <div className="min-w-0 xl:col-start-1">
+              {bars && (
+                <BookContext bars={bars} higher={higher} label={htfTf ?? undefined} issue={issue} />
+              )}
               <Details a={analysis} htf={htfTf} tf={tf} record={record} />
             </div>
           )}
