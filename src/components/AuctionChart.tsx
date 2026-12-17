@@ -81,7 +81,8 @@ export function AuctionChart({ bars, book }: { bars: FlowBar[]; book: Auction })
         level(opening.high, "OR high", T.trail);
         level(opening.low, "OR low", T.trail);
       }
-      if (balance && book.strategy !== "books" && book.strategy !== "sweep") {
+      const course = book.strategy === "flip" || book.strategy === "body";
+      if (!course && balance && book.strategy !== "books" && book.strategy !== "sweep") {
         if (book.strategy === "auction") {
           level(balance.high, "VAH", T.text);
           level(balance.low, "VAL", T.text);
@@ -95,16 +96,30 @@ export function AuctionChart({ bars, book }: { bars: FlowBar[]; book: Auction })
         level(p.target, "TP", T.tp, true);
       }
       const order = p?.order ?? book.pending?.order;
+      const z = p?.evidence ?? book.pending?.evidence ?? book.r.course?.evidence;
+      if (z && !order) {
+        level(z.high, "Zone high", T.trail);
+        level(z.low, "Zone low", T.trail);
+        if (z.shift != null) level(z.shift, "Shift", T.text);
+        if (book.pending) {
+          level(book.pending.stop, "STOP", T.stop);
+          level(book.pending.target, "TP", T.tp);
+        }
+      }
       if (order) {
         level(order.shift, "Shift", T.text);
-        level(order.limit === order.high ? order.low : order.high, "Gap edge", T.trail);
+        level(
+          order.limit === order.high ? order.low : order.high,
+          course ? "Flip edge" : "Gap edge",
+          T.trail,
+        );
         if (!p && book.pending) {
           level(order.limit, "LIMIT", T.entry);
           level(book.pending.stop, "STOP", T.stop);
           level(book.pending.target, "TP", T.tp);
         }
       }
-      if (book.strategy !== "sweep" && !opening && (p?.node ?? node) != null)
+      if (!course && book.strategy !== "sweep" && !opening && (p?.node ?? node) != null)
         level((p?.node ?? node)!, book.strategy === "books" ? "Trigger" : "LVN", T.trail);
       const markers = book.closed.flatMap((t) => [
         {
@@ -148,13 +163,15 @@ export function AuctionChart({ bars, book }: { bars: FlowBar[]; book: Auction })
       className="h-[390px] w-full sm:h-[500px]"
       role="img"
       aria-label={
-        book.strategy === "sweep"
-          ? "Liquidity sweep and structure shift with gap limit, stop and target"
-          : book.strategy === "books"
-            ? "34-period Wave with simulated entries, stops and targets"
-            : book.strategy !== "auction"
-              ? "Opening range with session VWAP and simulated trades"
-              : "Auction chart with session VWAP, prior value area and simulated trades"
+        book.strategy === "body" || book.strategy === "flip"
+          ? "Course study with price zone, simulated entry, stop and target"
+          : book.strategy === "sweep"
+            ? "Liquidity sweep and structure shift with gap limit, stop and target"
+            : book.strategy === "books"
+              ? "34-period Wave with simulated entries, stops and targets"
+              : book.strategy !== "auction"
+                ? "Opening range with session VWAP and simulated trades"
+                : "Auction chart with session VWAP, prior value area and simulated trades"
       }
     />
   );

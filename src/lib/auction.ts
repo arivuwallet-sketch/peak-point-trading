@@ -1,3 +1,4 @@
+import { stepCourse, courseState, type Evidence } from "./course";
 import { profile, sessionClock, signedVolume, type FlowBar, type Interval } from "./footprint";
 import { netReward } from "./setup";
 import { openingCandidate, openingRange, type OpeningRange } from "./opening";
@@ -16,12 +17,15 @@ type Model =
   | "Range rejection"
   | "Wave pullback"
   | "Buildup break"
+  | "Body zone retest"
+  | "Flip and sweep"
   | "Sweep and shift";
-export type Strategy = "auction" | "opening" | "rejection" | "books" | "sweep";
+export type Strategy = "auction" | "opening" | "rejection" | "books" | "sweep" | "body" | "flip";
 export type Setup = {
   model: Model;
   thesis?: string;
   order?: GapOrder;
+  evidence?: Evidence;
   probe?: { extreme: number; bars: 1 | 2 };
   screen?: { close: number; relative: number };
   maxRisk?: number;
@@ -44,6 +48,7 @@ export type Position = Setup & {
 };
 export type Closed = Position & { exit: number; end: number; reason: string; net: number };
 export type Reading = {
+  course?: ReturnType<typeof courseState>;
   liquidity?: ReturnType<typeof sweepState>;
   frame?: BookFrame | null | undefined;
   opening: OpeningRange | null;
@@ -232,7 +237,8 @@ export function openPaper(s: Setup, b: FlowBar, costPct: number): Position | nul
     risk <= 0 ||
     (isBook(s) && (s.dir * (b.open - s.edge) <= 0 || risk > (s.maxRisk ?? 0))) ||
     screenOpen(s, b.open) !== null ||
-    (s.model === "Range rejection" && s.dir * (b.open - s.edge) <= 0) ||
+    ((s.model === "Range rejection" || s.model === "Body zone retest") &&
+      s.dir * (b.open - s.edge) <= 0) ||
     (s.model === "Opening range" && (s.dir * (b.open - s.edge) <= 0 || risk > (s.maxRisk ?? 0))) ||
     (b.open * costPct) / 100 > 0.1 * risk ||
     netReward(b.open, s.stop, s.target, costPct) < 1.3
@@ -289,8 +295,17 @@ export function managePaper(
     if (d * (next - p.stop) > 0) p.stop = next;
   }
   if (p.order && d * (b.close - (d > 0 ? p.order.low : p.order.high)) < 0)
-    p.exitNext = "Closed through the far gap edge";
-  else if (!p.order && !isBook(p) && d * (b.close - p.node) < 0 && pressure < 0)
+    p.exitNext =
+      p.model === "Flip and sweep"
+        ? "Closed through the flip zone"
+        : "Closed through the far gap edge";
+  else if (
+    p.model === "Body zone retest" &&
+    p.evidence &&
+    d * (b.close - (d === 1 ? p.evidence.low : p.evidence.high)) < 0
+  )
+    p.exitNext = "Body zone failed";
+  else if (!p.order && !p.evidence && !isBook(p) && d * (b.close - p.node) < 0 && pressure < 0)
     p.exitNext =
       p.model === "Opening range"
         ? "Opening break failed with opposing pressure"
@@ -349,12 +364,15 @@ export function auction(
   }: Options,
 ) {
   const seconds = minutes * 60;
+  const course = strategy === "body" || strategy === "flip";
+  let stages = courseState();
   const sweep = strategy === "sweep";
   const books = strategy === "books";
   if (sweep && (![3, 4, 5].includes(reward) || !["first", "extreme"].includes(gapMode)))
     throw Error("Invalid gap settings.");
   let liquidity = sweepState();
   let queued = 0;
+  let zoneRejected = 0;
   let frames: (BookFrame | null)[] = [];
   const waveLine: { time: number; low: number; mid: number; high: number }[] = [];
   const opening = strategy === "opening";
@@ -408,6 +426,10 @@ export function auction(
       }
       if (position) incomplete++;
       r = blank(clock.day);
+      if (course) {
+        stages = courseState();
+        r.course = stages;
+      }
       if (sweep) {
         liquidity = sweepState();
         r.liquidity = liquidity;
@@ -433,7 +455,7 @@ export function auction(
     if (
       clock.minute !== 570 + history.length * minutes ||
       b.time % seconds !== 0 ||
-      (confirmed && !books && !sweep && !(b.volume > 0))
+      (confirmed && !books && !sweep && !course && !(b.volume > 0))
     )
       block = true;
     if (block) {
@@ -441,10 +463,11 @@ export function auction(
       position = null;
       pending = null;
       r.why =
-        books || sweep
+        books || sweep || course
           ? "Incomplete session. Waiting for a clean New York open."
           : "Incomplete session or missing volume. Simulation paused until a clean session.";
       r.state = "Data gap";
+      if (course) r.course = courseState();
       continue;
     }
     if (confirmed && books) {
@@ -456,11 +479,11 @@ export function auction(
     }
     if (pending?.order) {
       const inEvent = eventTime != null && Math.abs(b.time - eventTime) <= 900;
-      if (clock.minute >= 720 || b.time >= pending.order.expires || inEvent) {
+      if (clock.minute >= (course ? 945 : 720) || b.time >= pending.order.expires || inEvent) {
         pending = null;
         skipped++;
         r.state = "Order cancelled";
-        r.why = inEvent ? "Marked news window." : "Unfilled gap order expired.";
+        r.why = inEvent ? "Marked news window." : "Unfilled limit expired.";
       } else {
         position = gapFill(pending, b);
         if (position) pending = null;
@@ -503,7 +526,7 @@ export function auction(
           ? "Waiting for the bar to close."
           : position.exitNext
             ? position.exitNext + ". Exit at next open."
-            : books || sweep
+            : books || sweep || course
               ? "Watching stop and target. A confirmed failure exits at the next open."
               : "Watching for a stop, target or opposing pressure through the setup level.";
       break;
@@ -531,10 +554,10 @@ export function auction(
       r.opening = openingRange(history, openings);
       if (r.balance && r.opening.ratio != null && r.opening.ratio <= 1) quietSessions++;
     }
-    paused = opening || rejection || books || sweep ? r.sessionR <= -2 : r.losses >= 3;
+    paused = opening || rejection || books || sweep || course ? r.sessionR <= -2 : r.losses >= 3;
     const next = b.time + seconds;
     const nearEvent = eventTime != null && Math.abs(next - eventTime) <= 900;
-    const windowClosed = clock.minute + minutes >= 720;
+    const windowClosed = clock.minute + minutes >= (course ? 945 : 720);
     if (pending?.order && (next >= pending.order.expires || windowClosed || nearEvent)) {
       pending = null;
       skipped++;
@@ -551,34 +574,51 @@ export function auction(
           !paused && !position && !pending && !windowClosed && !nearEvent,
           aligned,
         )
-      : null;
+      : course
+        ? stepCourse(
+            stages,
+            history,
+            minutes,
+            tick,
+            costPct,
+            strategy,
+            !paused && !position && !pending && !windowClosed && !nearEvent,
+          )
+        : null;
     if (paused) {
       r.state = "Session locked";
       r.why =
-        opening || rejection || books || sweep
+        opening || rejection || books || sweep || course
           ? "Realized session loss reached 2R. No more entries this session."
           : "Three net losses. No more entries this session.";
     } else if (position) {
       r.state = "Managing position";
       r.why = position.exitNext
         ? position.exitNext + ". Exit at next open."
-        : sweep
-          ? "Monitor stop and target. A close through the far gap edge exits at the next open."
-          : books
-            ? "Exit next open on a close through the trigger or loss of the 20-bar mean with opposing MACD."
-            : "Monitor the next close for opposing pressure through the setup level.";
+        : course
+          ? "Monitor stop and target. A confirmed close through the far zone edge exits at the next open."
+          : sweep
+            ? "Monitor stop and target. A close through the far gap edge exits at the next open."
+            : books
+              ? "Exit next open on a close through the trigger or loss of the 20-bar mean with opposing MACD."
+              : "Monitor the next close for opposing pressure through the setup level.";
     } else if (scan) {
       if (windowClosed || nearEvent) {
         r.state = windowClosed ? "Entry window closed" : "Event window";
         r.why = windowClosed
-          ? "No new fills from noon New York time."
+          ? course
+            ? "No new fills from 15:45 New York time."
+            : "No new fills from noon New York time."
           : "New entries paused around the marked release.";
       } else if (pending?.order) {
         r.state = "Limit waiting";
-        r.why = "The gap has not traded yet. Cancel at expiry, noon or the marked news window.";
+        r.why = course
+          ? "Waiting for the first return to the flip zone. Cancel at expiry, 15:45 ET or the news window."
+          : "The gap has not traded yet. Cancel at expiry, noon or the marked news window.";
         r.node = pending.node;
       } else {
         r.state = scan.state;
+        if (course && scan.state === "Cost or risk rejected") zoneRejected++;
         r.why = scan.why;
         pending = scan.setup;
         if (pending) {
@@ -638,11 +678,12 @@ export function auction(
           r.why += " Volume and close passed. Reject a gap beyond 0.10R in the trade direction.";
       }
     }
-    if (pending?.order && pending.signal === b.time) queued++;
+    if (pending && (pending.order || course) && pending.signal === b.time) queued++;
   }
   return {
     r,
     queued,
+    zoneRejected,
     strategy,
     selective,
     protect,

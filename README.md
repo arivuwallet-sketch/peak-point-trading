@@ -2,6 +2,10 @@
 
 ChartSage analyzes price history and simulates entries and exits for stocks, commodities, forex and crypto. It does not execute orders. [Read the historical comparison and limitations](docs/replay.md) before using the signals.
 
+## Two video course studies
+
+Under **Auction scalper**, choose **Body zone · Retest** to study fxalexg's three-touch zones and engulfing confirmation or **Flip · Double sweep** to study Brad Goh's 15-minute context, second sweep and pullback entry. Both are experimental intraday adaptations. The [timestamped lesson notes](docs/course-study.md) and [72 historical runs](docs/course-results.csv) cover the rules, cost sensitivity and observed losses. Neither strategy is enabled by default.
+
 ## New York sweep study
 
 In **Auction scalper**, select **09:30 · Sweep and shift** for an optional one- or five-minute simulation based on the updated 9:30 course setup. Follow the sweep and structure shift, compare nearest and deepest gap entries, then inspect the stop and target. The [course notes and replay guide](docs/sweep-study.md) explain what was automated. The [144 runs](docs/sweep-results.csv) include higher costs and cases with no fills. Results vary by market and costs.

@@ -19,9 +19,11 @@ type Props = {
 const empty: FlowBar[] = [];
 const at = (t: number) => new Date(t * 1000).toISOString().slice(5, 16).replace("T", " ");
 const num = (n: number) => n.toLocaleString("en-US", { maximumFractionDigits: 2 });
-const strategies = ["auction", "opening", "rejection", "books", "sweep"] as const;
+const strategies = ["auction", "opening", "rejection", "books", "sweep", "body", "flip"] as const;
 const labels = {
   auction: "Auction retest",
+  body: "Body zone · Retest",
+  flip: "Flip · Double sweep",
   sweep: "09:30 · Sweep and shift",
   books: "Wave · book study",
   opening: "Opening range · 15m",
@@ -29,10 +31,23 @@ const labels = {
 };
 
 function entryReason(s: Setup) {
+  if (s.evidence?.breakout)
+    return (
+      s.thesis +
+      " Break at " +
+      at(s.evidence.breakout) +
+      " UTC. Zone " +
+      fmtPrice(s.evidence.low) +
+      "–" +
+      fmtPrice(s.evidence.high) +
+      "."
+    );
   if (s.order)
     return (
       s.thesis +
-      " Swept " +
+      (s.evidence?.firstTime
+        ? " First sweep at " + at(s.evidence.firstTime) + " UTC. Second sweep through "
+        : " Swept ") +
       fmtPrice(s.order.swept) +
       " at " +
       at(s.order.sweepTime) +
@@ -40,7 +55,7 @@ function entryReason(s: Setup) {
       fmtPrice(s.order.shift) +
       " at " +
       at(s.order.shiftTime) +
-      " UTC. Gap " +
+      (s.evidence ? " UTC. Flip zone " : " UTC. Gap ") +
       fmtPrice(s.order.low) +
       "–" +
       fmtPrice(s.order.high) +
@@ -90,7 +105,9 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
   const [gapMode, setGapMode] = useState<"first" | "extreme">("first");
   const [reward, setReward] = useState<3 | 4 | 5>(3);
   const [aligned, setAligned] = useState(false);
-  const study = sweep || strategy === "books";
+  const course = strategy === "body" || strategy === "flip";
+  const flip = strategy === "flip";
+  const study = course || sweep || strategy === "books";
   const books = strategy === "books";
   const [event, setEvent] = useState("");
   const eventTime =
@@ -141,13 +158,13 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
   const { r, position: p, preview, closed } = book;
   const sweepStress = useMemo(
     () =>
-      sweep && cost > 0
+      (course || sweep) && cost > 0
         ? auction(bars, {
             minutes,
             costPct: 2 * cost,
             tick,
             forming: !file,
-            strategy: "sweep",
+            strategy,
             selective,
             protect,
             eventTime,
@@ -158,6 +175,8 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
         : null,
     [
       sweep,
+      course,
+      strategy,
       cost,
       bars,
       minutes,
@@ -230,29 +249,49 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
     : (issue ?? (!book.regular ? "Outside the New York window" : null));
   const tone = book.net > 0 ? "text-bull" : book.net < 0 ? "text-bear" : "";
   const order = p?.order ?? book.pending?.order;
-  const values = sweep
+  const zone = p?.evidence ?? book.pending?.evidence ?? r.course?.evidence;
+  const trend = (v?: number) => (v === 1 ? "rising" : v === -1 ? "falling" : "mixed or waiting");
+  const values = course
     ? ([
-        ["Swept", order?.swept ?? r.liquidity?.active?.swept],
-        ["Shift", order?.shift ?? r.liquidity?.active?.shift],
-        ["Gap low", order?.low],
-        ["Gap high", order?.high],
-        ["Limit", order?.limit],
+        ["Zone low", zone?.low],
+        ["Zone high", zone?.high],
+        ...(flip
+          ? ([
+              ["Reaction", zone?.reaction],
+              ["Shift", zone?.shift],
+              ["Limit", order?.limit],
+            ] as const)
+          : ([
+              ["Touches", zone?.touches],
+              [
+                "Break level",
+                p?.edge ?? book.pending?.edge ?? (zone?.dir === 1 ? zone.high : zone?.low),
+              ],
+            ] as const)),
       ] as const)
-    : books
+    : sweep
       ? ([
-          ["Wave high", r.frame?.high],
-          ["Wave mid", r.frame?.mid],
-          ["Wave low", r.frame?.low],
-          ["Prior ATR", r.frame?.atr],
-          ["Trigger", p?.edge ?? book.pending?.edge ?? r.node],
+          ["Swept", order?.swept ?? r.liquidity?.active?.swept],
+          ["Shift", order?.shift ?? r.liquidity?.active?.shift],
+          ["Gap low", order?.low],
+          ["Gap high", order?.high],
+          ["Limit", order?.limit],
         ] as const)
-      : ([
-          [range ? "Opening high" : "Value area high", range ? r.opening?.high : r.balance?.high],
-          ["Control price", r.balance?.poc],
-          [range ? "Opening low" : "Value area low", range ? r.opening?.low : r.balance?.low],
-          ["VWAP", r.vwap],
-          [range ? "Range edge" : "Retest node", p?.node ?? book.pending?.node ?? r.node],
-        ] as const);
+      : books
+        ? ([
+            ["Wave high", r.frame?.high],
+            ["Wave mid", r.frame?.mid],
+            ["Wave low", r.frame?.low],
+            ["Prior ATR", r.frame?.atr],
+            ["Trigger", p?.edge ?? book.pending?.edge ?? r.node],
+          ] as const)
+        : ([
+            [range ? "Opening high" : "Value area high", range ? r.opening?.high : r.balance?.high],
+            ["Control price", r.balance?.poc],
+            [range ? "Opening low" : "Value area low", range ? r.opening?.low : r.balance?.low],
+            ["VWAP", r.vwap],
+            [range ? "Range edge" : "Retest node", p?.node ?? book.pending?.node ?? r.node],
+          ] as const);
   const levels = [...(r.bar?.levels ?? [])].sort((x, y) => y.price - x.price);
   async function upload(f?: File) {
     const id = ++request.current;
@@ -409,7 +448,72 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
       {study && (
         <section className="panel space-y-4 p-5">
           <div className="eyebrow">Experimental · Paper only</div>
-          {sweep ? (
+          {course ? (
+            <>
+              <h2 className="serif text-2xl">
+                {flip ? "Flip and double sweep" : "Three-touch zone retest"}
+              </h2>
+              <p className="text-sm leading-relaxed">
+                {flip
+                  ? "Brad Goh adaptation · Watch for a sweep in a 15m pullback, a failed reaction and another sweep. A closing shift arms a limit at the second sweep body. Stop beyond the wick and target 3R."
+                  : "fxalexg adaptation · Two trends must agree. Wait for a break of a zone with at least three body pivots, a retest and an engulfing close. Next-open entry with a stop beyond the zone and retest. Target 2R from the signal close."}
+              </p>
+              <div className="flex flex-wrap gap-3 border-y border-border py-3 text-sm">
+                <span>
+                  {flip ? "15m" : minutes === 1 ? "5m" : "15m"} · {trend(r.course?.bias)}
+                </span>
+                {!flip && (
+                  <span>
+                    {minutes === 1 ? "15m" : "30m"} · {trend(r.course?.slow)}
+                  </span>
+                )}
+                {zone && (
+                  <span>
+                    {zone.dir === 1 ? "Long" : "Short"} setup · {fmtPrice(zone.low)}–
+                    {fmtPrice(zone.high)}
+                  </span>
+                )}
+                {zone?.firstTime && <span>First sweep {at(zone.firstTime)} UTC</span>}
+                {zone?.breakout && <span>Break {at(zone.breakout)} UTC</span>}
+                {order && !p && <span>Expires {at(order.expires)} UTC or 15:45 ET if earlier</span>}
+              </div>
+              <p className="text-sm">
+                {r.state} · {r.why}
+              </p>
+              <p className="text-xs leading-relaxed">
+                Loaded sample · {book.zoneRejected} rejected for cost or risk · {book.queued} queued
+                · {book.count} closed ·{" "}
+                {book.count ? book.net.toFixed(2) + "R net" : "No settled result"}
+                {sweepStress && (
+                  <span className="block">
+                    Rechecked at {Number((cost * 2).toFixed(3))}% costs · {sweepStress.count} closed
+                    ·{" "}
+                    {sweepStress.count ? sweepStress.net.toFixed(2) + "R net" : "No settled result"}
+                  </span>
+                )}
+              </p>
+              <p className="text-xs text-muted-foreground">
+                {flip
+                  ? "Only two completed trades across NQ and ES at 0.01% costs in the course study. Both lost."
+                  : "The one-minute NQ and ES tests lost a combined 10.00R at 0.01% costs. The five-minute NQ result came from just four trades."}{" "}
+                These are intraday approximations. Higher timeframe candles must be complete.
+              </p>
+              <a
+                className="text-xs underline underline-offset-4"
+                target="_blank"
+                rel="noopener noreferrer"
+                href={
+                  flip
+                    ? "https://www.youtube.com/watch?v=1F7rFzRSsqY&t=28111s"
+                    : "https://www.youtube.com/watch?v=grw58BIzotU&t=18928s"
+                }
+              >
+                {flip
+                  ? "Watch the original scalping lesson at 7:48:31"
+                  : "Watch the original zone lesson at 5:15:28"}
+              </a>
+            </>
+          ) : sweep ? (
             <>
               <h2 className="serif text-2xl">Sweep, shift and gap retracement</h2>
               <p className="text-sm leading-relaxed">
@@ -548,8 +652,8 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
             Selective entries
             <span className="mt-1 block text-xs leading-relaxed text-muted-foreground">
               Require a close in the directional outer third and at least median volume.{" "}
-              {sweep
-                ? "Entry waits for a gap touch."
+              {sweep || flip
+                ? "Entry waits for a limit touch."
                 : "Skip entries that lose the level or chase price by more than 0.10R."}
             </span>
           </span>
@@ -682,7 +786,7 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
                     " Signal volume was " +
                       p.screen.relative.toFixed(2) +
                       "× the recent median. " +
-                      (sweep
+                      (sweep || flip
                         ? "The signal close qualified."
                         : "The directional close and opening price both qualified.")}
                 </p>
@@ -754,7 +858,7 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
             <p className="text-xs leading-relaxed text-muted-foreground">
               {sweep
                 ? "One position at a time. Entries stop at noon ET or a 2R realized loss. Gaps can exceed this limit."
-                : books
+                : books || course
                   ? "One position at a time. Lock at a 2R realized loss. No entries from 15:45 ET. Gaps can exceed the loss limit."
                   : rejection
                     ? "One attempt per side before 14:30 ET. Lock after a 2R realized loss. " +
@@ -892,9 +996,9 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
               book.filteredOpens +
               " of the skipped opens failed the extra checks · "}
           {opening && book.quietSessions + " sessions skipped for opening volume · "}
-          {book.skipped} {sweep ? "orders" : "opens"} skipped · {book.incomplete} positions excluded
-          after data gaps. {closed.length < 30 ? "Small sample. " : ""}Modeled costs apply to every
-          completed position. Historical win rates cannot predict the next trade.
+          {book.skipped} {sweep || flip ? "orders" : "opens"} skipped · {book.incomplete} positions
+          excluded after data gaps. {closed.length < 30 ? "Small sample. " : ""}Modeled costs apply
+          to every completed position. Historical win rates cannot predict the next trade.
           {closed.length > 0 &&
             " The interval assumes independent trades. Clustered losses can make it too narrow."}
         </p>
