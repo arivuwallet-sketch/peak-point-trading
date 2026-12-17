@@ -2,6 +2,10 @@
 
 ChartSage analyzes price history and simulates entries and exits for stocks, commodities, forex and crypto. It does not execute orders. [Read the historical comparison and limitations](docs/replay.md) before using the signals.
 
+## New York sweep study
+
+In **Auction scalper**, select **09:30 · Sweep and shift** for an optional one- or five-minute simulation based on the updated 9:30 course setup. Follow the sweep and structure shift, compare nearest and deepest gap entries, then inspect the stop and target. The [course notes and replay guide](docs/sweep-study.md) explain what was automated. The [144 runs](docs/sweep-results.csv) include higher costs and cases with no fills. Results vary by market and costs.
+
 ## Wave study
 
 The main chart now compares the 34-period Wave with momentum and volatility bands. In **Auction scalper**, choose **Wave · book study** for a separate paper replay with annotated triggers, a manual event window and cash risk sizing. The [book guide and audit](docs/book-study.md) document all three sources and [48 historical runs](docs/book-results.csv). The new rules lost money overall and remain optional.

@@ -19,15 +19,33 @@ type Props = {
 const empty: FlowBar[] = [];
 const at = (t: number) => new Date(t * 1000).toISOString().slice(5, 16).replace("T", " ");
 const num = (n: number) => n.toLocaleString("en-US", { maximumFractionDigits: 2 });
-const strategies = ["auction", "opening", "rejection", "books"] as const;
+const strategies = ["auction", "opening", "rejection", "books", "sweep"] as const;
 const labels = {
   auction: "Auction retest",
+  sweep: "09:30 · Sweep and shift",
   books: "Wave · book study",
   opening: "Opening range · 15m",
   rejection: "Range rejection · 30m",
 };
 
 function entryReason(s: Setup) {
+  if (s.order)
+    return (
+      s.thesis +
+      " Swept " +
+      fmtPrice(s.order.swept) +
+      " at " +
+      at(s.order.sweepTime) +
+      " UTC. Shift through " +
+      fmtPrice(s.order.shift) +
+      " at " +
+      at(s.order.shiftTime) +
+      " UTC. Gap " +
+      fmtPrice(s.order.low) +
+      "–" +
+      fmtPrice(s.order.high) +
+      "."
+    );
   if (s.thesis) return s.thesis + " Trigger " + fmtPrice(s.edge) + ".";
   if (s.probe) {
     const action = s.dir > 0 ? "Low reclaimed" : "High rejected";
@@ -68,6 +86,11 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
   const opening = strategy === "opening";
   const rejection = strategy === "rejection";
   const range = opening || rejection;
+  const sweep = strategy === "sweep";
+  const [gapMode, setGapMode] = useState<"first" | "extreme">("first");
+  const [reward, setReward] = useState<3 | 4 | 5>(3);
+  const [aligned, setAligned] = useState(false);
+  const study = sweep || strategy === "books";
   const books = strategy === "books";
   const [event, setEvent] = useState("");
   const eventTime =
@@ -82,7 +105,7 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
       ? 0.25
       : file
         ? fileTick
-        : books && symbol === "EURUSD=X"
+        : study && symbol === "EURUSD=X"
           ? 0.00001
           : 0;
   const book = useMemo(
@@ -96,10 +119,58 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
         selective,
         protect,
         eventTime,
+        gapMode,
+        reward,
+        aligned,
       }),
-    [bars, minutes, cost, tick, file, strategy, selective, protect, eventTime],
+    [
+      bars,
+      minutes,
+      cost,
+      tick,
+      file,
+      strategy,
+      selective,
+      protect,
+      eventTime,
+      gapMode,
+      reward,
+      aligned,
+    ],
   );
   const { r, position: p, preview, closed } = book;
+  const sweepStress = useMemo(
+    () =>
+      sweep && cost > 0
+        ? auction(bars, {
+            minutes,
+            costPct: 2 * cost,
+            tick,
+            forming: !file,
+            strategy: "sweep",
+            selective,
+            protect,
+            eventTime,
+            gapMode,
+            reward,
+            aligned,
+          })
+        : null,
+    [
+      sweep,
+      cost,
+      bars,
+      minutes,
+      tick,
+      file,
+      selective,
+      protect,
+      eventTime,
+      gapMode,
+      reward,
+      aligned,
+    ],
+  );
   const comparison = useMemo(() => {
     if (!compare) return [];
     const variants = strategies.map((id) => ({ id, original: false }));
@@ -115,6 +186,9 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
               forming: !file,
               strategy: id,
               eventTime,
+              gapMode,
+              reward,
+              aligned,
               selective: !original && selective,
               protect: !original && protect,
             });
@@ -134,27 +208,51 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
         stressed,
       };
     });
-  }, [compare, strategy, book, bars, minutes, cost, tick, file, selective, protect, eventTime]);
+  }, [
+    compare,
+    strategy,
+    book,
+    bars,
+    minutes,
+    cost,
+    tick,
+    file,
+    selective,
+    protect,
+    eventTime,
+    gapMode,
+    reward,
+    aligned,
+  ]);
   const last = bars.at(-1);
   const paused = file
     ? "Historical replay"
     : (issue ?? (!book.regular ? "Outside the New York window" : null));
   const tone = book.net > 0 ? "text-bull" : book.net < 0 ? "text-bear" : "";
-  const values = books
+  const order = p?.order ?? book.pending?.order;
+  const values = sweep
     ? ([
-        ["Wave high", r.frame?.high],
-        ["Wave mid", r.frame?.mid],
-        ["Wave low", r.frame?.low],
-        ["Prior ATR", r.frame?.atr],
-        ["Trigger", p?.edge ?? book.pending?.edge ?? r.node],
+        ["Swept", order?.swept ?? r.liquidity?.active?.swept],
+        ["Shift", order?.shift ?? r.liquidity?.active?.shift],
+        ["Gap low", order?.low],
+        ["Gap high", order?.high],
+        ["Limit", order?.limit],
       ] as const)
-    : ([
-        [range ? "Opening high" : "Value area high", range ? r.opening?.high : r.balance?.high],
-        ["Control price", r.balance?.poc],
-        [range ? "Opening low" : "Value area low", range ? r.opening?.low : r.balance?.low],
-        ["VWAP", r.vwap],
-        [range ? "Range edge" : "Retest node", p?.node ?? book.pending?.node ?? r.node],
-      ] as const);
+    : books
+      ? ([
+          ["Wave high", r.frame?.high],
+          ["Wave mid", r.frame?.mid],
+          ["Wave low", r.frame?.low],
+          ["Prior ATR", r.frame?.atr],
+          ["Trigger", p?.edge ?? book.pending?.edge ?? r.node],
+        ] as const)
+      : ([
+          [range ? "Opening high" : "Value area high", range ? r.opening?.high : r.balance?.high],
+          ["Control price", r.balance?.poc],
+          [range ? "Opening low" : "Value area low", range ? r.opening?.low : r.balance?.low],
+          ["VWAP", r.vwap],
+          [range ? "Range edge" : "Retest node", p?.node ?? book.pending?.node ?? r.node],
+        ] as const);
   const levels = [...(r.bar?.levels ?? [])].sort((x, y) => y.price - x.price);
   async function upload(f?: File) {
     const id = ++request.current;
@@ -308,16 +406,108 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
           intervals pause the paper simulation. Review interrupted trades below.
         </p>
       )}
-      {books && (
+      {study && (
         <section className="panel space-y-4 p-5">
           <div className="eyebrow">Experimental · Paper only</div>
-          <h2 className="serif text-2xl">Wave pullbacks and buildup breaks</h2>
-          <BookPanel frame={r.frame} />
-          <p className="text-xs leading-relaxed">
-            A Wave reclaim or tight range break needs momentum and room to the next swing. The base
-            strategy lost money on both NQ and ES at 1m and 5m with 0.01% costs. Use the comparison
-            below to check the loaded sample.
-          </p>
+          {sweep ? (
+            <>
+              <h2 className="serif text-2xl">Sweep, shift and gap retracement</h2>
+              <p className="text-sm leading-relaxed">
+                09:30–12:00 New York. Wait for a swing sweep and a later close through the opposite
+                swing. Place a simulated limit at the near edge of a fresh three-candle gap. Risk
+                extends beyond the sweep extreme. No fill after 30 minutes or from noon.
+              </p>
+              <div className="flex flex-wrap gap-4 text-sm">
+                <label>
+                  Gap on retracement{" "}
+                  <select
+                    className="rounded border border-border bg-card p-2"
+                    value={gapMode}
+                    onChange={(e) => setGapMode(e.target.value as "first" | "extreme")}
+                  >
+                    <option value="first">Nearest</option>
+                    <option value="extreme">Deepest</option>
+                  </select>
+                </label>
+                <label>
+                  Target{" "}
+                  <select
+                    className="rounded border border-border bg-card p-2"
+                    value={reward}
+                    onChange={(e) => setReward(Number(e.target.value) as 3 | 4 | 5)}
+                  >
+                    {[3, 4, 5].map((n) => (
+                      <option key={n} value={n}>
+                        {n}R
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={aligned}
+                    onChange={(e) => setAligned(e.target.checked)}
+                  />
+                  Require trend and price zone
+                </label>
+              </div>
+              {aligned && (
+                <p className="text-xs">
+                  Compare the two 15-minute blocks before the sweep. Buy below their midpoint in a
+                  rising market or sell above it in a falling one.
+                </p>
+              )}
+              <div className="space-y-1 border-y border-border py-3 text-sm">
+                <p>
+                  Loaded history · {book.queued} limits placed · {book.skipped} cancelled ·{" "}
+                  {book.count} closed ·{" "}
+                  {book.count ? book.net.toFixed(2) + "R net" : "No settled result"}
+                </p>
+                {sweepStress && (
+                  <p>
+                    Replay at {Number((2 * cost).toFixed(3))}% cost · {sweepStress.queued} limits
+                    placed · {sweepStress.count} closed ·{" "}
+                    {sweepStress.count ? sweepStress.net.toFixed(2) + "R net" : "No settled result"}
+                  </p>
+                )}
+                <p className="text-xs text-muted-foreground">
+                  This replay checks eligibility again at higher costs. The comparison table keeps
+                  the same fills.
+                </p>
+              </div>
+              {order && (
+                <p className="text-sm">
+                  Sweep at {at(order.sweepTime)} · Extreme {fmtPrice(order.extreme)} · Shift at{" "}
+                  {at(order.shiftTime)}
+                  {!p && " · 30-minute expiry " + at(order.expires)} UTC.{" "}
+                  {order.midpoint != null
+                    ? "Prior midpoint " +
+                      fmtPrice(order.midpoint) +
+                      " · " +
+                      (order.bias === 1 ? "rising" : order.bias === -1 ? "falling" : "mixed") +
+                      "."
+                    : "Under 30 minutes of prior data."}
+                </p>
+              )}
+              <p className="text-xs text-muted-foreground">
+                The one-minute study had 10 wins in 35 NQ trades and 5 in 24 ES trades with the
+                nearest gap, 3R and 0.01% costs. At 0.02%, NQ lost 1.53R. The trend and zone filter
+                produced no closed trades. Touches assume fills. A stop takes priority if the price
+                path is unclear.
+              </p>
+            </>
+          ) : (
+            <>
+              <h2 className="serif text-2xl">Wave pullbacks and buildup breaks</h2>
+              <BookPanel frame={r.frame} />
+              <p className="text-xs leading-relaxed">
+                A Wave reclaim or tight range break needs momentum and room to the next swing. The
+                base strategy lost money on both NQ and ES at 1m and 5m with 0.01% costs. Use the
+                comparison below to check the loaded sample.
+              </p>
+            </>
+          )}
           <label className="flex flex-wrap items-center gap-2 text-sm">
             Scheduled release (UTC)
             <input
@@ -357,8 +547,10 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
           <span className="text-sm">
             Selective entries
             <span className="mt-1 block text-xs leading-relaxed text-muted-foreground">
-              Require a close in the directional outer third and at least median volume. Skip
-              entries that lose the level or chase price by more than 0.10R.
+              Require a close in the directional outer third and at least median volume.{" "}
+              {sweep
+                ? "Entry waits for a gap touch."
+                : "Skip entries that lose the level or chase price by more than 0.10R."}
             </span>
           </span>
         </label>
@@ -378,13 +570,13 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
           </span>
         </label>
       </fieldset>
-      {!books && (protect || selective) && (
+      {!study && (protect || selective) && (
         <p className="text-xs text-muted-foreground">
           These rules raised the share of winning trades in a ten-market study, but the average
           trade still lost money at 0.01% cost. Compare strategies to check this history.
         </p>
       )}
-      {!books &&
+      {!study &&
         !selective &&
         !protect &&
         (rejection ? (
@@ -436,7 +628,7 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
           <section className="panel space-y-3 p-5" role="status">
             <div className="eyebrow">
               {paused ? "Historical view" : "Paper position"} · {r.day} ·{" "}
-              {range || books ? r.sessionR.toFixed(2) + "R settled" : r.losses + "/3 losses"}
+              {range || study ? r.sessionR.toFixed(2) + "R settled" : r.losses + "/3 losses"}
             </div>
             <h2 className="serif text-3xl">
               {preview
@@ -446,14 +638,18 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
                   : book.paused
                     ? "Session locked"
                     : book.pending
-                      ? "Awaiting next open"
+                      ? order
+                        ? "Limit waiting"
+                        : "Awaiting next open"
                       : "Flat"}
             </h2>
             {book.pending && (
               <p className="text-sm">
                 {book.pending.dir > 0 ? "Long" : "Short"} · {book.pending.model} · Proposed stop{" "}
-                {fmtPrice(book.pending.stop)} · Target {fmtPrice(book.pending.target)}. The next
-                open must still offer 1.3R after costs.
+                {fmtPrice(book.pending.stop)} · Target {fmtPrice(book.pending.target)}.{" "}
+                {order
+                  ? "Limit " + fmtPrice(order.limit) + " on a later return."
+                  : "The next open must still offer 1.3R after costs."}
               </p>
             )}
             {p && (
@@ -471,25 +667,31 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
                   ))}
                 </dl>
                 <p className="text-xs leading-relaxed">
-                  Entered at {at(p.time)} UTC. {entryReason(p)}
+                  {p.order && !file && p.time === bars.at(-1)?.time
+                    ? "Provisional limit touch"
+                    : "Entered"}{" "}
+                  at {at(p.time)} UTC. {entryReason(p)}
                   {!p.thesis && (
                     <>
                       {p.relative.toFixed(2)}× the median and {(100 * p.pressure).toFixed(0)}%
                       directional pressure.
                     </>
                   )}
-                  {!books && !range && " The reference boundary was " + fmtPrice(p.edge) + "."}
+                  {!study && !range && " The reference boundary was " + fmtPrice(p.edge) + "."}
                   {p.screen &&
                     " Signal volume was " +
                       p.screen.relative.toFixed(2) +
-                      "× the recent median. The directional close and opening price both qualified."}
+                      "× the recent median. " +
+                      (sweep
+                        ? "The signal close qualified."
+                        : "The directional close and opening price both qualified.")}
                 </p>
                 <p className="text-xs leading-relaxed">
                   {p.dir * (p.stop - p.entry) > 0
                     ? "Profit stop active after a confirmed 0.75R move with aligned pressure."
                     : p.stop === p.entry
                       ? "Stop tightened to entry after a strong 1R close."
-                      : books
+                      : study
                         ? "Initial stop active."
                         : rejection
                           ? "Stop beyond the failed break by " +
@@ -507,7 +709,7 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
                     {preview.reason} at {fmtPrice(preview.exit)}. Provisional until the bar closes.
                   </p>
                 )}
-                {!paused && !preview && streamedPairs.has(symbol) && (
+                {!file && !paused && !preview && streamedPairs.has(symbol) && (
                   <ExitWatch
                     key={[p.time, p.stop].join("-")}
                     symbol={symbol}
@@ -534,14 +736,14 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
             </h2>
             <dl className="flex flex-wrap justify-between gap-4 font-mono text-sm">
               {[
-                ["Delta", books && !r.bar?.volume ? "—" : num(r.delta)],
-                ["Session CVD", books && !r.bar?.volume ? "—" : num(r.cvd)],
+                ["Delta", study && !r.bar?.volume ? "—" : num(r.delta)],
+                ["Session CVD", study && !r.bar?.volume ? "—" : num(r.cvd)],
                 opening
                   ? [
                       "Open vs median",
                       r.opening?.ratio == null ? "—" : r.opening.ratio.toFixed(2) + "×",
                     ]
-                  : ["Volume", books && !r.bar?.volume ? "—" : r.relative.toFixed(2) + "×"],
+                  : ["Volume", study && !r.bar?.volume ? "—" : r.relative.toFixed(2) + "×"],
               ].map(([k, v]) => (
                 <div key={k}>
                   <dt className="eyebrow">{k}</dt>
@@ -550,17 +752,19 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
               ))}
             </dl>
             <p className="text-xs leading-relaxed text-muted-foreground">
-              {books
-                ? "One position at a time. Lock at a 2R realized loss. No entries from 15:45 ET. Gaps can exceed the loss limit."
-                : rejection
-                  ? "One attempt per side before 14:30 ET. Lock after a 2R realized loss. " +
-                    "Gaps and fees can exceed this limit."
-                  : opening
-                    ? "Opening volume uses " +
-                      (r.opening?.sessions ?? 0) +
-                      " prior sessions (3–5 required). One attempt per side before 11:00 ET. " +
-                      "Lock after a 2R realized loss. Gaps and costs can exceed this limit."
-                    : "One position at a time. Stop after three net losses. No entries from 15:45 ET."}{" "}
+              {sweep
+                ? "One position at a time. Entries stop at noon ET or a 2R realized loss. Gaps can exceed this limit."
+                : books
+                  ? "One position at a time. Lock at a 2R realized loss. No entries from 15:45 ET. Gaps can exceed the loss limit."
+                  : rejection
+                    ? "One attempt per side before 14:30 ET. Lock after a 2R realized loss. " +
+                      "Gaps and fees can exceed this limit."
+                    : opening
+                      ? "Opening volume uses " +
+                        (r.opening?.sessions ?? 0) +
+                        " prior sessions (3–5 required). One attempt per side before 11:00 ET. " +
+                        "Lock after a 2R realized loss. Gaps and costs can exceed this limit."
+                      : "One position at a time. Stop after three net losses. No entries from 15:45 ET."}{" "}
               Replays update with loaded history. No broker orders.
             </p>
           </section>
@@ -688,9 +892,9 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
               book.filteredOpens +
               " of the skipped opens failed the extra checks · "}
           {opening && book.quietSessions + " sessions skipped for opening volume · "}
-          {book.skipped} opens skipped · {book.incomplete} positions excluded after data gaps.{" "}
-          {closed.length < 30 ? "Small sample. " : ""}Modeled costs apply to every completed
-          position. Historical win rates cannot predict the next trade.
+          {book.skipped} {sweep ? "orders" : "opens"} skipped · {book.incomplete} positions excluded
+          after data gaps. {closed.length < 30 ? "Small sample. " : ""}Modeled costs apply to every
+          completed position. Historical win rates cannot predict the next trade.
           {closed.length > 0 &&
             " The interval assumes independent trades. Clustered losses can make it too narrow."}
         </p>

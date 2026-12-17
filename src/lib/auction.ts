@@ -6,6 +6,8 @@ import { protectionPrice, screenEntry, screenOpen, winInterval } from "./precisi
 
 import { bookDecision, bookExit, bookFrames, type BookFrame } from "./bookStudy";
 
+import { gapFill, stepSweep, sweepState, type GapMode, type GapOrder } from "./sweep";
+
 type Balance = NonNullable<ReturnType<typeof profile>>;
 type Model =
   | "Continuation"
@@ -13,11 +15,13 @@ type Model =
   | "Opening range"
   | "Range rejection"
   | "Wave pullback"
-  | "Buildup break";
-export type Strategy = "auction" | "opening" | "rejection" | "books";
+  | "Buildup break"
+  | "Sweep and shift";
+export type Strategy = "auction" | "opening" | "rejection" | "books" | "sweep";
 export type Setup = {
   model: Model;
   thesis?: string;
+  order?: GapOrder;
   probe?: { extreme: number; bars: 1 | 2 };
   screen?: { close: number; relative: number };
   maxRisk?: number;
@@ -40,6 +44,7 @@ export type Position = Setup & {
 };
 export type Closed = Position & { exit: number; end: number; reason: string; net: number };
 export type Reading = {
+  liquidity?: ReturnType<typeof sweepState>;
   frame?: BookFrame | null | undefined;
   opening: OpeningRange | null;
   sessionR: number;
@@ -64,6 +69,9 @@ type Options = {
   selective?: boolean;
   protect?: boolean;
   eventTime?: number | undefined;
+  gapMode?: GapMode;
+  reward?: 3 | 4 | 5;
+  aligned?: boolean;
 };
 const efficiency = (bars: FlowBar[]) => {
   const start = bars[0].open;
@@ -218,6 +226,7 @@ function candidate(
 const isBook = (s: Setup) => s.model === "Wave pullback" || s.model === "Buildup break";
 
 export function openPaper(s: Setup, b: FlowBar, costPct: number): Position | null {
+  if (s.order) return null;
   const risk = s.dir * (b.open - s.stop);
   if (
     risk <= 0 ||
@@ -250,9 +259,12 @@ export function managePaper(
     reason,
     net: (d * (exit - p.entry) - (p.entry * costPct) / 100) / p.risk,
   });
+  // When a resting limit fills intrabar, the bar's favorable extreme
+  // might predate the fill. Credit a same-bar target only if proven by close.
+  const intrabar = !!p.order && p.time === b.time && d * (b.open - p.entry) > 0;
   if (d * (b.open - p.stop) <= 0) return finish(b.open, "Opened through stop");
   if (p.exitNext) return finish(b.open, p.exitNext);
-  if (d * (b.open - p.target) >= 0) return finish(p.target, "Target at open");
+  if (!intrabar && d * (b.open - p.target) >= 0) return finish(p.target, "Target at open");
   if (d * ((d > 0 ? b.low : b.high) - p.stop) <= 0)
     return finish(
       p.stop,
@@ -262,7 +274,8 @@ export function managePaper(
           ? "Entry protection"
           : "Protective stop",
     );
-  if (d * ((d > 0 ? b.high : b.low) - p.target) >= 0) return finish(p.target, p.targetBasis);
+  if (d * ((intrabar ? b.close : d > 0 ? b.high : b.low) - p.target) >= 0)
+    return finish(p.target, p.targetBasis);
   if (!confirmed) return null;
   if (lastBar) return finish(b.close, "Session cutoff");
   const pressure = d * signedVolume(b);
@@ -275,7 +288,9 @@ export function managePaper(
     const next = improved ?? (progress >= p.risk ? p.entry : p.stop);
     if (d * (next - p.stop) > 0) p.stop = next;
   }
-  if (!isBook(p) && d * (b.close - p.node) < 0 && pressure < 0)
+  if (p.order && d * (b.close - (d > 0 ? p.order.low : p.order.high)) < 0)
+    p.exitNext = "Closed through the far gap edge";
+  else if (!p.order && !isBook(p) && d * (b.close - p.node) < 0 && pressure < 0)
     p.exitNext =
       p.model === "Opening range"
         ? "Opening break failed with opposing pressure"
@@ -328,10 +343,18 @@ export function auction(
     selective = false,
     protect = false,
     eventTime,
+    gapMode = "first",
+    reward = 3,
+    aligned = false,
   }: Options,
 ) {
   const seconds = minutes * 60;
+  const sweep = strategy === "sweep";
   const books = strategy === "books";
+  if (sweep && (![3, 4, 5].includes(reward) || !["first", "extreme"].includes(gapMode)))
+    throw Error("Invalid gap settings.");
+  let liquidity = sweepState();
+  let queued = 0;
   let frames: (BookFrame | null)[] = [];
   const waveLine: { time: number; low: number; mid: number; high: number }[] = [];
   const opening = strategy === "opening";
@@ -385,6 +408,10 @@ export function auction(
       }
       if (position) incomplete++;
       r = blank(clock.day);
+      if (sweep) {
+        liquidity = sweepState();
+        r.liquidity = liquidity;
+      }
       if (books) {
         // Aligned rolling arrays. Only read a frame after its bar closes.
         frames = bookFrames(
@@ -406,16 +433,17 @@ export function auction(
     if (
       clock.minute !== 570 + history.length * minutes ||
       b.time % seconds !== 0 ||
-      (confirmed && !books && !(b.volume > 0))
+      (confirmed && !books && !sweep && !(b.volume > 0))
     )
       block = true;
     if (block) {
       if (position) incomplete++;
       position = null;
       pending = null;
-      r.why = books
-        ? "Incomplete session. Waiting for a clean New York open."
-        : "Incomplete session or missing volume. Simulation paused until a clean session.";
+      r.why =
+        books || sweep
+          ? "Incomplete session. Waiting for a clean New York open."
+          : "Incomplete session or missing volume. Simulation paused until a clean session.";
       r.state = "Data gap";
       continue;
     }
@@ -426,7 +454,18 @@ export function auction(
         waveLine.push({ time: b.time, low, mid, high });
       }
     }
-    if (pending) {
+    if (pending?.order) {
+      const inEvent = eventTime != null && Math.abs(b.time - eventTime) <= 900;
+      if (clock.minute >= 720 || b.time >= pending.order.expires || inEvent) {
+        pending = null;
+        skipped++;
+        r.state = "Order cancelled";
+        r.why = inEvent ? "Marked news window." : "Unfilled gap order expired.";
+      } else {
+        position = gapFill(pending, b);
+        if (position) pending = null;
+      }
+    } else if (pending) {
       position = openPaper(pending, b, costPct);
       if (!position) {
         skipped++;
@@ -464,7 +503,7 @@ export function auction(
           ? "Waiting for the bar to close."
           : position.exitNext
             ? position.exitNext + ". Exit at next open."
-            : books
+            : books || sweep
               ? "Watching stop and target. A confirmed failure exits at the next open."
               : "Watching for a stop, target or opposing pressure through the setup level.";
       break;
@@ -492,20 +531,62 @@ export function auction(
       r.opening = openingRange(history, openings);
       if (r.balance && r.opening.ratio != null && r.opening.ratio <= 1) quietSessions++;
     }
-    paused = opening || rejection || books ? r.sessionR <= -2 : r.losses >= 3;
+    paused = opening || rejection || books || sweep ? r.sessionR <= -2 : r.losses >= 3;
+    const next = b.time + seconds;
+    const nearEvent = eventTime != null && Math.abs(next - eventTime) <= 900;
+    const windowClosed = clock.minute + minutes >= 720;
+    if (pending?.order && (next >= pending.order.expires || windowClosed || nearEvent)) {
+      pending = null;
+      skipped++;
+    }
+    const scan: ReturnType<typeof stepSweep> | null = sweep
+      ? stepSweep(
+          liquidity,
+          history,
+          seconds,
+          tick,
+          costPct,
+          gapMode,
+          reward,
+          !paused && !position && !pending && !windowClosed && !nearEvent,
+          aligned,
+        )
+      : null;
     if (paused) {
       r.state = "Session locked";
       r.why =
-        opening || rejection || books
+        opening || rejection || books || sweep
           ? "Realized session loss reached 2R. No more entries this session."
           : "Three net losses. No more entries this session.";
     } else if (position) {
       r.state = "Managing position";
       r.why = position.exitNext
         ? position.exitNext + ". Exit at next open."
-        : books
-          ? "Exit next open on a close through the trigger or loss of the 20-bar mean with opposing MACD."
-          : "Monitor the next close for opposing pressure through the setup level.";
+        : sweep
+          ? "Monitor stop and target. A close through the far gap edge exits at the next open."
+          : books
+            ? "Exit next open on a close through the trigger or loss of the 20-bar mean with opposing MACD."
+            : "Monitor the next close for opposing pressure through the setup level.";
+    } else if (scan) {
+      if (windowClosed || nearEvent) {
+        r.state = windowClosed ? "Entry window closed" : "Event window";
+        r.why = windowClosed
+          ? "No new fills from noon New York time."
+          : "New entries paused around the marked release.";
+      } else if (pending?.order) {
+        r.state = "Limit waiting";
+        r.why = "The gap has not traded yet. Cancel at expiry, noon or the marked news window.";
+        r.node = pending.node;
+      } else {
+        r.state = scan.state;
+        r.why = scan.why;
+        pending = scan.setup;
+        if (pending) {
+          pending.relative = r.relative;
+          pending.pressure = b.volume > 0 ? (pending.dir * r.delta) / b.volume : 0;
+          r.node = pending.node;
+        }
+      }
     } else if (books) {
       r.state = "Waiting";
       if (clock.minute + minutes >= 945) {
@@ -542,7 +623,7 @@ export function auction(
     } else if (history.length < 13 || clock.minute + minutes < 585)
       r.why = "Building the opening range and volume baseline.";
     else pending = candidate(history, r, balances, tick, costPct);
-    if (selective && pending) {
+    if (selective && pending && pending.signal === b.time) {
       const reason = screenEntry(pending, b, r.relative);
       if (reason) {
         // Range models spend an attempt only once the signal is queued.
@@ -552,13 +633,16 @@ export function auction(
         r.state = "Entry filtered";
         r.why = reason;
       } else {
-        pending.screen = { close: b.close, relative: r.relative };
-        r.why += " Volume and close passed. Reject a gap beyond 0.10R in the trade direction.";
+        if (!pending.order) pending.screen = { close: b.close, relative: r.relative };
+        if (!pending.order)
+          r.why += " Volume and close passed. Reject a gap beyond 0.10R in the trade direction.";
       }
     }
+    if (pending?.order && pending.signal === b.time) queued++;
   }
   return {
     r,
+    queued,
     strategy,
     selective,
     protect,
