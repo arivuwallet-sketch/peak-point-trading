@@ -2,6 +2,10 @@
 
 ChartSage analyzes price history and simulates entries and exits for stocks, commodities, forex and crypto. It does not execute orders. [Read the historical comparison and limitations](docs/replay.md) before using the signals.
 
+## Compare 5R exits
+
+Under **Auction scalper → Combined · Nine strategies**, choose a paper exit plan. The 90-minute 5R plan gained 18.03R on all five-minute data but lost 0.80R on later dates and 6.00R overall at doubled costs. Only five of 192 trades reached the full target. The original remains the default. See the [5R study](docs/five-r-study.md), [results](docs/five-r-results.csv) and [trade log](docs/five-r-trades.csv).
+
 ## Combined paper strategy
 
 Choose **Auction scalper → Combined · Nine strategies** on 5m for a single-position simulation across the nine existing sources. The selected rule requires three checks, caps targets at 1.5R and waits for a second setup failure while keeping stops active. It won 26 of 67 later trades and lost 0.93R at 0.01% round-trip costs. See the [selection process and results](docs/combined-study.md), [all strategies](docs/combined-results.csv) and [trade log](docs/combined-trades.csv). The original default remains unchanged.

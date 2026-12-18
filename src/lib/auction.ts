@@ -1,3 +1,4 @@
+import { fiveOrder, holdingMinutes, tightenSteps, type ExitPlan } from "./fiveR";
 import {
   sources,
   choose,
@@ -64,6 +65,7 @@ export type Setup = {
   relative: number;
 };
 export type Position = Setup & {
+  stepStop?: number;
   warning?: string | undefined;
   trailArmed?: boolean;
   atrStop?: number;
@@ -101,6 +103,7 @@ type Options = {
   strategy?: Strategy;
   selective?: boolean;
   protect?: boolean;
+  exitPlan?: ExitPlan;
   atrTrail?: boolean;
   eventTime?: number | undefined;
   gapMode?: GapMode;
@@ -314,13 +317,15 @@ export function managePaper(
   if (d * ((d > 0 ? b.low : b.high) - p.stop) <= 0)
     return finish(
       p.stop,
-      p.atrStop === p.stop
-        ? "ATR trailing stop"
-        : d * (p.stop - p.entry) > 0
-          ? "Profit stop"
-          : p.stop === p.entry
-            ? "Entry protection"
-            : "Protective stop",
+      p.stepStop === p.stop
+        ? "5R trailing stop"
+        : p.atrStop === p.stop
+          ? "ATR trailing stop"
+          : d * (p.stop - p.entry) > 0
+            ? "Profit stop"
+            : p.stop === p.entry
+              ? "Entry protection"
+              : "Protective stop",
     );
   if (d * ((intrabar ? b.close : d > 0 ? b.high : b.low) - p.target) >= 0)
     return finish(p.target, p.targetBasis);
@@ -336,6 +341,7 @@ export function managePaper(
     const next = improved ?? (progress >= p.risk ? p.entry : p.stop);
     if (d * (next - p.stop) > 0) p.stop = next;
   }
+  tightenSteps(p, b.close);
   if (p.order && d * (b.close - (d > 0 ? p.order.low : p.order.high)) < 0)
     p.exitNext =
       p.model === "Flip and sweep"
@@ -362,7 +368,8 @@ export function managePaper(
         : p.model === "Range rejection"
           ? "Reclaimed edge lost with opposing pressure"
           : "Node failed with opposing pressure";
-  else if (b.time - p.time + barSeconds >= 30 * 60) p.exitNext = "30-minute time limit";
+  else if (b.time - p.time + barSeconds >= holdingMinutes(p.blend?.plan) * 60)
+    p.exitNext = holdingMinutes(p.blend?.plan) + "-minute time limit";
   return null;
 }
 
@@ -399,7 +406,7 @@ function clockFor(bar: FlowBar) {
 // Provisional touches are visible separately and excluded from settled stats.
 export function auction(bars: FlowBar[], options: Options) {
   if (options.strategy !== "combined") return replay(bars, options);
-  return combinedReplay(bars, options)(selectedRule);
+  return combinedReplay(bars, options)({ ...selectedRule, plan: options.exitPlan ?? "standard" });
 }
 
 // Build each independent source once. Signal snapshots are captured at the
@@ -605,8 +612,17 @@ function replay(
       }
       pending = null;
     }
+    if (position && position.time === b.time) {
+      if (position.blend?.plan && position.blend.plan !== "standard") {
+        if (!fiveOrder(position, costPct)) {
+          position = null;
+          skipped++;
+          r.state = "Invalid 5R price";
+          r.why = "A positive target at five times the initial risk is unavailable.";
+        }
+      } else capTarget(position);
+    }
     if (position) {
-      if (position.time === b.time) capTarget(position);
       const exit = managePaper(
         position,
         b,
@@ -621,7 +637,9 @@ function replay(
         position.exitNext = bookExit(position, b.close, r.frame ?? null);
       if (mix?.rule.confirm && confirmed && !exit) {
         const reason = position.exitNext;
-        if (b.time - position.time + seconds >= 1800) position.exitNext = "30-minute time limit";
+        const hold = holdingMinutes(position.blend?.plan);
+        if (b.time - position.time + seconds >= hold * 60)
+          position.exitNext = hold + "-minute time limit";
         else if (reason && !position.warning) {
           position.warning = reason;
           position.exitNext = null;
@@ -749,7 +767,9 @@ function replay(
           ? position.warning
             ? position.warning +
               ". A second failure on the next close schedules an exit. The stop stays active."
-            : "Source stop and capped target active. Two consecutive failures or the 30-minute limit schedule a next-open exit."
+            : "Stop and target active. Two consecutive failures or the " +
+              holdingMinutes(position.blend?.plan) +
+              "-minute limit schedule a next-open exit."
           : isVwap
             ? "A close through the setup level exits next open. The protective stop remains active."
             : course

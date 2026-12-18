@@ -1,3 +1,4 @@
+import type { ExitPlan } from "./fiveR";
 import type { Setup, Reading, Position } from "./auction";
 import type { FlowBar } from "./footprint";
 
@@ -18,11 +19,13 @@ export type BlendRule = {
   cap: 0 | 0.75 | 1 | 1.5;
   early: boolean;
   confirm: boolean;
+  plan?: ExitPlan;
 };
 export const selectedRule: BlendRule = { minimum: 3, cap: 1.5, early: false, confirm: true };
 export type Proposal = { source: Source; setup: Setup };
 export type BlendDetails = {
   source: Source;
+  plan?: ExitPlan;
   checks: string[];
   support: Source[];
   cap: number;
@@ -97,7 +100,17 @@ export function choose(
     stats.weak++;
     return null;
   }
-  return { ...setup, blend: { source, checks, support: confirmations, cap: rule.cap, tick } };
+  return {
+    ...setup,
+    blend: {
+      source,
+      checks,
+      support: confirmations,
+      cap: rule.cap,
+      tick,
+      plan: rule.plan ?? "standard",
+    },
+  };
 }
 
 // Apply the cap after the original setup passes its fill and reward checks.

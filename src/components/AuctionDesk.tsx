@@ -1,6 +1,8 @@
+import { exitPlans, type ExitPlan, profitComparison, holdingMinutes } from "@/lib/fiveR";
+import { selectedRule } from "@/lib/combined";
 import { flatLimit } from "@/lib/vwapStudy";
 import { useMemo, useState, useRef } from "react";
-import { auction, type Strategy, type Setup } from "@/lib/auction";
+import { auction, combinedReplay, type Strategy, type Setup } from "@/lib/auction";
 import { fmtPrice } from "@/lib/analysis";
 import { readMinutes, parsePrints, type Interval, type FlowBar } from "@/lib/footprint";
 import { BookPanel, PaperBudget } from "./BookPanel";
@@ -160,6 +162,7 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
   const isVwap = strategy === "bands" || strategy === "pullback";
   const [trail, setTrail] = useState(false);
   const atrTrail = isVwap && trail;
+  const [exitPlan, setExitPlan] = useState<ExitPlan>("standard");
   const combined = strategy === "combined";
   const study = combined || isVwap || course || sweep || strategy === "books";
   const books = strategy === "books";
@@ -179,8 +182,25 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
         : study && symbol === "EURUSD=X"
           ? 0.00001
           : 0;
+  const exitRuns = useMemo(() => {
+    if (!combined) return null;
+    const run = combinedReplay(bars, {
+      minutes,
+      costPct: cost,
+      tick,
+      forming: !file,
+      selective,
+      protect,
+      eventTime,
+    });
+    return (Object.keys(exitPlans) as ExitPlan[]).map((plan) => ({
+      plan,
+      stats: run({ ...selectedRule, plan }),
+    }));
+  }, [combined, bars, minutes, cost, tick, file, selective, protect, eventTime]);
   const book = useMemo(
     () =>
+      exitRuns?.find((x) => x.plan === exitPlan)?.stats ??
       auction(bars, {
         minutes,
         costPct: cost,
@@ -196,6 +216,8 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
         aligned,
       }),
     [
+      exitRuns,
+      exitPlan,
       bars,
       minutes,
       cost,
@@ -252,7 +274,8 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
   const comparison = useMemo(() => {
     if (!compare) return [];
     const variants = strategies.map((id) => ({ id, original: false }));
-    if (selective || protect || atrTrail) variants.push({ id: strategy, original: true });
+    if (selective || protect || atrTrail || (combined && exitPlan !== "standard"))
+      variants.push({ id: strategy, original: true });
     return variants.map(({ id, original }) => {
       const result =
         id === strategy && !original
@@ -288,6 +311,8 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
       };
     });
   }, [
+    combined,
+    exitPlan,
     compare,
     strategy,
     book,
@@ -533,21 +558,105 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
             <>
               <h2 className="serif text-2xl">Combined · Nine strategies</h2>
               <p className="text-sm leading-relaxed">
-                One position at a time. Opposing signals on the same candle cancel each other.
-                Require three of five checks and cap the target at 1.5R from the fill. A setup
-                failure needs two consecutive closed bars. Protective stops remain active
-                throughout.
+                One position at a time. Opposing signals cancel. Require three of five checks. Two
+                consecutive failed closes trigger an exit at the next open. Stops stay active.
               </p>
-              <p className="text-xs text-muted-foreground">
-                {minutes === 5
-                  ? "5m matches the historical selection."
-                  : "Use 5m to reproduce the selected interval. This is a separate 1m simulation."}{" "}
-                Use 0.01% round-trip cost and leave both optional rules off to match the study. The
-                nine sources use their baseline settings.
-              </p>
+              <label className="block space-y-2 text-sm">
+                <span className="eyebrow block">Paper exit plan</span>
+                <select
+                  className="w-full rounded-md border border-border bg-background px-3 py-2"
+                  value={exitPlan}
+                  onChange={(e) => setExitPlan(e.target.value as ExitPlan)}
+                >
+                  {Object.entries(exitPlans).map(([key, name]) => (
+                    <option key={key} value={key}>
+                      {name}
+                    </option>
+                  ))}
+                </select>
+              </label>
               <p className="text-xs leading-relaxed">
-                Historical test · The selected 5m rules won 26 of 67 trades (38.81%) and lost 0.93R
-                after costs on the later dates. The counts below use the currently loaded history.
+                {exitPlan === "standard"
+                  ? "Cap the source target at 1.5R from the fill."
+                  : "Replace the source target at fill with 5× initial stop distance plus modeled costs, rounded outward to the tick. This can exceed the source objective."}{" "}
+                {exitPlan === "staircase" &&
+                  "Closes at +2R, +3R and +4R raise protection to +1R, +2R and +3R before costs on subsequent bars. "}
+                Time limit {holdingMinutes(exitPlan)} minutes. Session rules can exit earlier.
+              </p>
+              {exitRuns && (
+                <div className="space-y-2">
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-xs text-right tabular-nums">
+                      <caption className="text-left pb-2">
+                        Loaded history · Closed trades after costs
+                      </caption>
+                      <thead>
+                        <tr>
+                          {["Plan", "Wins", "Win %", "Target hits", "Net R", "Drawdown R"].map(
+                            (h) => (
+                              <th key={h} className="first:text-left p-2">
+                                {h}
+                              </th>
+                            ),
+                          )}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {exitRuns.map(({ plan, stats }) => (
+                          <tr
+                            key={plan}
+                            className={exitPlan === plan ? "bg-muted font-semibold" : ""}
+                          >
+                            <th scope="row" className="text-left p-2">
+                              {exitPlans[plan]}
+                            </th>
+                            <td className="p-2">
+                              {stats.wins}/{stats.count}
+                            </td>
+                            <td className="p-2">
+                              {stats.winPct !== null ? stats.winPct.toFixed(1) : "—"}
+                            </td>
+                            <td className="p-2">
+                              {
+                                stats.closed.filter(
+                                  (t) =>
+                                    t.exit === t.target &&
+                                    (t.reason === t.targetBasis || t.reason === "Target at open"),
+                                ).length
+                              }
+                            </td>
+                            <td className="p-2">{stats.net.toFixed(2)}</td>
+                            <td className="p-2">{stats.dd.toFixed(2)}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                  {exitRuns.some((x) => x.stats.incomplete > 0) && (
+                    <p className="text-xs">
+                      Interrupted trades are excluded. Data gaps can distort comparisons.
+                    </p>
+                  )}
+                  {exitPlan !== "standard" && (
+                    <p className="text-sm">
+                      {(() => {
+                        const c = profitComparison(exitRuns[0].stats.net, book.net);
+                        return !c
+                          ? "A 5× comparison needs a profitable original run."
+                          : !book.count
+                            ? "No completed trades for this plan."
+                            : `Five times original net R is ${c.goal.toFixed(3)}R. Selected plan earned ${book.net.toFixed(3)}R. Goal ${c.reached ? "met" : "missed"} on loaded history.`;
+                      })()}{" "}
+                      A 5R target does not imply 5× account growth.
+                    </p>
+                  )}
+                </div>
+              )}
+              <p className="text-xs text-muted-foreground">
+                Historical study · 5m, 0.01% round trip, both optional switches off. The original
+                earned +0.86R overall and −0.93R on later dates. The 90-minute 5R plan without
+                trailing earned +18.03R overall and −0.80R on later dates. All four plans lost on
+                the later dates.
               </p>
               <div className="grid grid-cols-2 gap-3 border-y border-border py-3 sm:grid-cols-4">
                 {(
@@ -998,13 +1107,16 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
                 {book.pending.dir > 0 ? "Long" : "Short"} · {book.pending.model} · Proposed stop{" "}
                 {fmtPrice(book.pending.stop)} · {combined ? "Source objective" : "Target"}{" "}
                 {fmtPrice(book.pending.target)}.{" "}
-                {combined && "Final target capped at 1.5R from fill. "}{" "}
+                {combined &&
+                  (exitPlan === "standard"
+                    ? "Final target capped at 1.5R from fill. "
+                    : "5R target calculated at fill after costs. ")}{" "}
                 {isVwap
                   ? "Provisional target. Recheck price, cost and risk at the next open."
                   : order
                     ? "Limit " + fmtPrice(order.limit) + " on a later return."
                     : combined
-                      ? "The source must still offer 1.3R after costs before the cap."
+                      ? "The source must still offer 1.3R after costs at entry."
                       : "The next open must still offer 1.3R after costs."}
               </p>
             )}
@@ -1043,23 +1155,25 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
                         : "The directional close and opening price both qualified.")}
                 </p>
                 <p className="text-xs leading-relaxed">
-                  {p.atrStop === p.stop
-                    ? "ATR stop active. Last confirmed adjustment applies from the next candle."
-                    : p.dir * (p.stop - p.entry) > 0
-                      ? "Profit stop active after a confirmed 0.75R move with aligned pressure."
-                      : p.stop === p.entry
-                        ? "Stop tightened to entry after a strong 1R close."
-                        : study
-                          ? "Initial stop active."
-                          : rejection
-                            ? "Stop beyond the failed break by " +
-                              (tick ? "one tick." : "2% of the range.")
-                            : opening
-                              ? "Stop beyond the range edge and both breakout bars by " +
-                                (tick ? "one tick." : "2% of the opening range.")
-                              : "Stop beyond the retest extreme with " +
-                                (tick ? "two ticks" : "0.12 ATR") +
-                                " of buffer."}{" "}
+                  {p.stepStop === p.stop
+                    ? "5R trailing stop active. "
+                    : p.atrStop === p.stop
+                      ? "ATR stop active. Last confirmed adjustment applies from the next candle."
+                      : p.dir * (p.stop - p.entry) > 0
+                        ? "Profit stop active after a confirmed 0.75R move with aligned pressure."
+                        : p.stop === p.entry
+                          ? "Stop tightened to entry after a strong 1R close."
+                          : study
+                            ? "Initial stop active."
+                            : rejection
+                              ? "Stop beyond the failed break by " +
+                                (tick ? "one tick." : "2% of the range.")
+                              : opening
+                                ? "Stop beyond the range edge and both breakout bars by " +
+                                  (tick ? "one tick." : "2% of the opening range.")
+                                : "Stop beyond the retest extreme with " +
+                                  (tick ? "two ticks" : "0.12 ATR") +
+                                  " of buffer."}{" "}
                   Full exit at {p.targetBasis}.
                 </p>
                 {preview && (
@@ -1144,7 +1258,7 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
               Same loaded history and {cost}% cost per round trip. Double cost deducts another{" "}
               {cost}% from each original fill. The models have different warm-up periods. Small
               samples and interrupted positions can distort results.
-              {(selective || protect || atrTrail) &&
+              {(selective || protect || atrTrail || (combined && exitPlan !== "standard")) &&
                 " The original row switches off optional entry and stop rules."}
             </p>
             <div className="overflow-auto">
