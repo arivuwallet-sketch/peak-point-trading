@@ -50,6 +50,25 @@ export function AuctionChart({ bars, book }: { bars: FlowBar[]; book: Auction })
           return value == null ? { time: b.time as Time } : { time: b.time as Time, value };
         }),
       );
+      const isVwap = book.strategy === "bands" || book.strategy === "pullback";
+      if (isVwap) {
+        for (const key of ["upper", "lower"] as const) {
+          const line = chart.addSeries(LW.LineSeries, {
+            color: T.trail,
+            lineWidth: 1,
+            lineStyle: LW.LineStyle.Dashed,
+            lastValueVisible: false,
+            priceLineVisible: false,
+          });
+          const frames = new Map(book.bandLine.map((x) => [x.time, x[key]]));
+          line.setData(
+            bars.map((b) => {
+              const value = frames.get(b.time);
+              return value == null ? { time: b.time as Time } : { time: b.time as Time, value };
+            }),
+          );
+        }
+      }
       if (book.strategy === "books") {
         for (const key of ["low", "mid", "high"] as const) {
           const line = chart.addSeries(LW.LineSeries, {
@@ -81,8 +100,18 @@ export function AuctionChart({ bars, book }: { bars: FlowBar[]; book: Auction })
         level(opening.high, "OR high", T.trail);
         level(opening.low, "OR low", T.trail);
       }
+      if (isVwap) {
+        const setup = book.position ?? book.pending;
+        if (setup) {
+          level(setup.edge, setup.vwapSignal?.reference ?? "Trigger", T.text);
+          if (!book.position) {
+            level(setup.stop, "STOP", T.stop);
+            level(setup.target, "Est. 2R", T.tp);
+          }
+        }
+      }
       const course = book.strategy === "flip" || book.strategy === "body";
-      if (!course && balance && book.strategy !== "books" && book.strategy !== "sweep") {
+      if (!course && !isVwap && balance && book.strategy !== "books" && book.strategy !== "sweep") {
         if (book.strategy === "auction") {
           level(balance.high, "VAH", T.text);
           level(balance.low, "VAL", T.text);
@@ -119,7 +148,7 @@ export function AuctionChart({ bars, book }: { bars: FlowBar[]; book: Auction })
           level(book.pending.target, "TP", T.tp);
         }
       }
-      if (!course && book.strategy !== "sweep" && !opening && (p?.node ?? node) != null)
+      if (!course && !isVwap && book.strategy !== "sweep" && !opening && (p?.node ?? node) != null)
         level((p?.node ?? node)!, book.strategy === "books" ? "Trigger" : "LVN", T.trail);
       const markers = book.closed.flatMap((t) => [
         {
@@ -163,15 +192,17 @@ export function AuctionChart({ bars, book }: { bars: FlowBar[]; book: Auction })
       className="h-[390px] w-full sm:h-[500px]"
       role="img"
       aria-label={
-        book.strategy === "body" || book.strategy === "flip"
-          ? "Course study with price zone, simulated entry, stop and target"
-          : book.strategy === "sweep"
-            ? "Liquidity sweep and structure shift with gap limit, stop and target"
-            : book.strategy === "books"
-              ? "34-period Wave with simulated entries, stops and targets"
-              : book.strategy !== "auction"
-                ? "Opening range with session VWAP and simulated trades"
-                : "Auction chart with session VWAP, prior value area and simulated trades"
+        book.strategy === "bands" || book.strategy === "pullback"
+          ? "Session VWAP, two deviation bands, simulated entry, stop and target"
+          : book.strategy === "body" || book.strategy === "flip"
+            ? "Course study with price zone, simulated entry, stop and target"
+            : book.strategy === "sweep"
+              ? "Liquidity sweep and structure shift with gap limit, stop and target"
+              : book.strategy === "books"
+                ? "34-period Wave with simulated entries, stops and targets"
+                : book.strategy !== "auction"
+                  ? "Opening range with session VWAP and simulated trades"
+                  : "Auction chart with session VWAP, prior value area and simulated trades"
       }
     />
   );

@@ -2,6 +2,10 @@
 
 ChartSage analyzes price history and simulates entries and exits for stocks, commodities, forex and crypto. It does not execute orders. [Read the historical comparison and limitations](docs/replay.md) before using the signals.
 
+## Session VWAP strategies
+
+In **Auction scalper**, choose **VWAP · Failed break** to test a reversal at the second deviation band or **VWAP · Trend pullback** to test a volume-confirmed continuation. Compare the fixed 2R target with or without the optional volatility trail. The [eight lesson references and guide](docs/vwap-study.md) and [108 replay results](docs/vwap-results.csv) show how the rules work and where they lost money. These studies are optional.
+
 ## Two video course studies
 
 Under **Auction scalper**, choose **Body zone · Retest** to study fxalexg's three-touch zones and engulfing confirmation or **Flip · Double sweep** to study Brad Goh's 15-minute context, second sweep and pullback entry. Both are experimental intraday adaptations. The [timestamped lesson notes](docs/course-study.md) and [72 historical runs](docs/course-results.csv) cover the rules, cost sensitivity and observed losses. Neither strategy is enabled by default.

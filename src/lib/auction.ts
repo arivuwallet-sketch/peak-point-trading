@@ -1,3 +1,12 @@
+import {
+  newBands,
+  addBar,
+  tightenVwap,
+  vwapDecision,
+  vwapTarget,
+  type BandFrame,
+  type VwapSignal,
+} from "./vwapStudy";
 import { stepCourse, courseState, type Evidence } from "./course";
 import { profile, sessionClock, signedVolume, type FlowBar, type Interval } from "./footprint";
 import { netReward } from "./setup";
@@ -18,12 +27,16 @@ type Model =
   | "Wave pullback"
   | "Buildup break"
   | "Body zone retest"
+  | "VWAP failure test"
+  | "VWAP pullback"
   | "Flip and sweep"
   | "Sweep and shift";
-export type Strategy = "auction" | "opening" | "rejection" | "books" | "sweep" | "body" | "flip";
+export type Strategy =
+  "auction" | "opening" | "rejection" | "books" | "sweep" | "body" | "flip" | "bands" | "pullback";
 export type Setup = {
   model: Model;
   thesis?: string;
+  vwapSignal?: VwapSignal;
   order?: GapOrder;
   evidence?: Evidence;
   probe?: { extreme: number; bars: 1 | 2 };
@@ -40,6 +53,8 @@ export type Setup = {
   relative: number;
 };
 export type Position = Setup & {
+  trailArmed?: boolean;
+  atrStop?: number;
   time: number;
   entry: number;
   risk: number;
@@ -48,6 +63,7 @@ export type Position = Setup & {
 };
 export type Closed = Position & { exit: number; end: number; reason: string; net: number };
 export type Reading = {
+  band?: BandFrame;
   course?: ReturnType<typeof courseState>;
   liquidity?: ReturnType<typeof sweepState>;
   frame?: BookFrame | null | undefined;
@@ -73,6 +89,7 @@ type Options = {
   strategy?: Strategy;
   selective?: boolean;
   protect?: boolean;
+  atrTrail?: boolean;
   eventTime?: number | undefined;
   gapMode?: GapMode;
   reward?: 3 | 4 | 5;
@@ -233,6 +250,17 @@ const isBook = (s: Setup) => s.model === "Wave pullback" || s.model === "Buildup
 export function openPaper(s: Setup, b: FlowBar, costPct: number): Position | null {
   if (s.order) return null;
   const risk = s.dir * (b.open - s.stop);
+  if (s.vwapSignal) {
+    const target = vwapTarget(b.open, s.stop, s.dir, s.vwapSignal.ticks);
+    if (
+      !(target > 0) ||
+      s.dir * (b.open - s.edge) <= 0 ||
+      risk > (s.maxRisk ?? 0) ||
+      (s.model === "VWAP failure test" && s.dir * (s.vwapSignal.frame.mean - b.open) <= 0)
+    )
+      return null;
+    s = { ...s, target };
+  }
   if (
     risk <= 0 ||
     (isBook(s) && (s.dir * (b.open - s.edge) <= 0 || risk > (s.maxRisk ?? 0))) ||
@@ -274,18 +302,20 @@ export function managePaper(
   if (d * ((d > 0 ? b.low : b.high) - p.stop) <= 0)
     return finish(
       p.stop,
-      d * (p.stop - p.entry) > 0
-        ? "Profit stop"
-        : p.stop === p.entry
-          ? "Entry protection"
-          : "Protective stop",
+      p.atrStop === p.stop
+        ? "ATR trailing stop"
+        : d * (p.stop - p.entry) > 0
+          ? "Profit stop"
+          : p.stop === p.entry
+            ? "Entry protection"
+            : "Protective stop",
     );
   if (d * ((intrabar ? b.close : d > 0 ? b.high : b.low) - p.target) >= 0)
     return finish(p.target, p.targetBasis);
   if (!confirmed) return null;
   if (lastBar) return finish(b.close, "Session cutoff");
   const pressure = d * signedVolume(b);
-  if (pressure >= 0.25 * b.volume && b.volume > 0) {
+  if ((!p.vwapSignal || protect) && pressure >= 0.25 * b.volume && b.volume > 0) {
     const progress = d * (b.close - p.entry);
     const improved =
       protect && progress >= 0.75 * p.risk
@@ -305,7 +335,15 @@ export function managePaper(
     d * (b.close - (d === 1 ? p.evidence.low : p.evidence.high)) < 0
   )
     p.exitNext = "Body zone failed";
-  else if (!p.order && !p.evidence && !isBook(p) && d * (b.close - p.node) < 0 && pressure < 0)
+  else if (p.vwapSignal && d * (b.close - p.edge) < 0) p.exitNext = "VWAP setup level lost";
+  else if (
+    !p.vwapSignal &&
+    !p.order &&
+    !p.evidence &&
+    !isBook(p) &&
+    d * (b.close - p.node) < 0 &&
+    pressure < 0
+  )
     p.exitNext =
       p.model === "Opening range"
         ? "Opening break failed with opposing pressure"
@@ -357,6 +395,7 @@ export function auction(
     strategy = "auction",
     selective = false,
     protect = false,
+    atrTrail = false,
     eventTime,
     gapMode = "first",
     reward = 3,
@@ -364,6 +403,9 @@ export function auction(
   }: Options,
 ) {
   const seconds = minutes * 60;
+  const isVwap = strategy === "bands" || strategy === "pullback";
+  let bandState = newBands();
+  const bandLine: BandFrame[] = [];
   const course = strategy === "body" || strategy === "flip";
   let stages = courseState();
   const sweep = strategy === "sweep";
@@ -426,6 +468,7 @@ export function auction(
       }
       if (position) incomplete++;
       r = blank(clock.day);
+      if (isVwap) bandState = newBands();
       if (course) {
         stages = courseState();
         r.course = stages;
@@ -467,6 +510,7 @@ export function auction(
           ? "Incomplete session. Waiting for a clean New York open."
           : "Incomplete session or missing volume. Simulation paused until a clean session.";
       r.state = "Data gap";
+      if (isVwap) delete r.band;
       if (course) r.course = courseState();
       continue;
     }
@@ -526,7 +570,7 @@ export function auction(
           ? "Waiting for the bar to close."
           : position.exitNext
             ? position.exitNext + ". Exit at next open."
-            : books || sweep || course
+            : books || sweep || course || isVwap
               ? "Watching stop and target. A confirmed failure exits at the next open."
               : "Watching for a stop, target or opposing pressure through the setup level.";
       break;
@@ -549,64 +593,86 @@ export function auction(
     volume += b.volume;
     r.vwap = volume > 0 ? pv / volume : null;
     if (r.vwap !== null) vwapLine.push({ time: b.time, value: r.vwap });
+    const previousBand = r.band;
+    if (isVwap) {
+      r.band = addBar(bandState, b);
+      bandLine.push(r.band);
+      if (position && !position.exitNext) tightenVwap(position, b, r.band.atr);
+    }
     history.push(b);
     if ((opening || rejection) && history.length === rangeBars) {
       r.opening = openingRange(history, openings);
       if (r.balance && r.opening.ratio != null && r.opening.ratio <= 1) quietSessions++;
     }
-    paused = opening || rejection || books || sweep || course ? r.sessionR <= -2 : r.losses >= 3;
+    paused =
+      opening || rejection || books || sweep || course || isVwap ? r.sessionR <= -2 : r.losses >= 3;
     const next = b.time + seconds;
     const nearEvent = eventTime != null && Math.abs(next - eventTime) <= 900;
-    const windowClosed = clock.minute + minutes >= (course ? 945 : 720);
+    const windowClosed = clock.minute + minutes >= (course || isVwap ? 945 : 720);
     if (pending?.order && (next >= pending.order.expires || windowClosed || nearEvent)) {
       pending = null;
       skipped++;
     }
-    const scan: ReturnType<typeof stepSweep> | null = sweep
-      ? stepSweep(
-          liquidity,
-          history,
-          seconds,
-          tick,
-          costPct,
-          gapMode,
-          reward,
-          !paused && !position && !pending && !windowClosed && !nearEvent,
-          aligned,
-        )
-      : course
-        ? stepCourse(
-            stages,
+    const scan: ReturnType<typeof stepSweep> | null =
+      isVwap && r.band
+        ? vwapDecision(
             history,
-            minutes,
+            r.band,
+            previousBand,
+            r.balance,
+            strategy,
             tick,
             costPct,
-            strategy,
-            !paused && !position && !pending && !windowClosed && !nearEvent,
+            r.relative,
+            atrTrail,
           )
-        : null;
+        : sweep
+          ? stepSweep(
+              liquidity,
+              history,
+              seconds,
+              tick,
+              costPct,
+              gapMode,
+              reward,
+              !paused && !position && !pending && !windowClosed && !nearEvent,
+              aligned,
+            )
+          : course
+            ? stepCourse(
+                stages,
+                history,
+                minutes,
+                tick,
+                costPct,
+                strategy,
+                !paused && !position && !pending && !windowClosed && !nearEvent,
+              )
+            : null;
     if (paused) {
       r.state = "Session locked";
       r.why =
-        opening || rejection || books || sweep || course
+        opening || rejection || books || sweep || course || isVwap
           ? "Realized session loss reached 2R. No more entries this session."
           : "Three net losses. No more entries this session.";
     } else if (position) {
       r.state = "Managing position";
       r.why = position.exitNext
         ? position.exitNext + ". Exit at next open."
-        : course
-          ? "Monitor stop and target. A confirmed close through the far zone edge exits at the next open."
-          : sweep
-            ? "Monitor stop and target. A close through the far gap edge exits at the next open."
-            : books
-              ? "Exit next open on a close through the trigger or loss of the 20-bar mean with opposing MACD."
-              : "Monitor the next close for opposing pressure through the setup level.";
+        : isVwap
+          ? "A close through the setup level exits next open. The protective stop remains active."
+          : course
+            ? "Monitor stop and target. A confirmed close through the far zone edge exits at the next open."
+            : sweep
+              ? "Monitor stop and target. A close through the far gap edge exits at the next open."
+              : books
+                ? "Exit next open on a close through the trigger or loss of the 20-bar mean with opposing MACD."
+                : "Monitor the next close for opposing pressure through the setup level.";
     } else if (scan) {
       if (windowClosed || nearEvent) {
         r.state = windowClosed ? "Entry window closed" : "Event window";
         r.why = windowClosed
-          ? course
+          ? course || isVwap
             ? "No new fills from 15:45 New York time."
             : "No new fills from noon New York time."
           : "New entries paused around the marked release.";
@@ -618,7 +684,7 @@ export function auction(
         r.node = pending.node;
       } else {
         r.state = scan.state;
-        if (course && scan.state === "Cost or risk rejected") zoneRejected++;
+        if ((course || isVwap) && scan.state === "Cost or risk rejected") zoneRejected++;
         r.why = scan.why;
         pending = scan.setup;
         if (pending) {
@@ -678,7 +744,7 @@ export function auction(
           r.why += " Volume and close passed. Reject a gap beyond 0.10R in the trade direction.";
       }
     }
-    if (pending && (pending.order || course) && pending.signal === b.time) queued++;
+    if (pending && (pending.order || course || isVwap) && pending.signal === b.time) queued++;
   }
   return {
     r,
@@ -698,6 +764,7 @@ export function auction(
     paused,
     waveLine,
     vwapLine,
+    bandLine,
     skipped,
     incomplete,
     ...performanceStats(closed),

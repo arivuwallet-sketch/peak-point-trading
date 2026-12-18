@@ -1,3 +1,4 @@
+import { flatLimit } from "@/lib/vwapStudy";
 import { useMemo, useState, useRef } from "react";
 import { auction, type Strategy, type Setup } from "@/lib/auction";
 import { fmtPrice } from "@/lib/analysis";
@@ -19,10 +20,22 @@ type Props = {
 const empty: FlowBar[] = [];
 const at = (t: number) => new Date(t * 1000).toISOString().slice(5, 16).replace("T", " ");
 const num = (n: number) => n.toLocaleString("en-US", { maximumFractionDigits: 2 });
-const strategies = ["auction", "opening", "rejection", "books", "sweep", "body", "flip"] as const;
+const strategies = [
+  "auction",
+  "opening",
+  "rejection",
+  "books",
+  "sweep",
+  "body",
+  "flip",
+  "bands",
+  "pullback",
+] as const;
 const labels = {
   auction: "Auction retest",
   body: "Body zone · Retest",
+  bands: "VWAP · Failed break",
+  pullback: "VWAP · Trend pullback",
   flip: "Flip · Double sweep",
   sweep: "09:30 · Sweep and shift",
   books: "Wave · book study",
@@ -31,6 +44,28 @@ const labels = {
 };
 
 function entryReason(s: Setup) {
+  if (s.vwapSignal) {
+    const { frame, reference, trail } = s.vwapSignal;
+    return (
+      s.thesis +
+      " " +
+      reference +
+      " " +
+      fmtPrice(s.edge) +
+      ". VWAP " +
+      fmtPrice(frame.mean) +
+      ", outer bands " +
+      fmtPrice(frame.lower) +
+      "–" +
+      fmtPrice(frame.upper) +
+      ", drift " +
+      frame.drift?.toFixed(3) +
+      " ATR. Volume " +
+      s.relative.toFixed(2) +
+      "× median." +
+      (trail ? " Trailing enabled after a 1R close." : "")
+    );
+  }
   if (s.evidence?.breakout)
     return (
       s.thesis +
@@ -107,7 +142,10 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
   const [aligned, setAligned] = useState(false);
   const course = strategy === "body" || strategy === "flip";
   const flip = strategy === "flip";
-  const study = course || sweep || strategy === "books";
+  const isVwap = strategy === "bands" || strategy === "pullback";
+  const [trail, setTrail] = useState(false);
+  const atrTrail = isVwap && trail;
+  const study = isVwap || course || sweep || strategy === "books";
   const books = strategy === "books";
   const [event, setEvent] = useState("");
   const eventTime =
@@ -136,6 +174,7 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
         selective,
         protect,
         eventTime,
+        atrTrail,
         gapMode,
         reward,
         aligned,
@@ -150,6 +189,7 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
       selective,
       protect,
       eventTime,
+      atrTrail,
       gapMode,
       reward,
       aligned,
@@ -158,7 +198,7 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
   const { r, position: p, preview, closed } = book;
   const sweepStress = useMemo(
     () =>
-      (course || sweep) && cost > 0
+      (isVwap || course || sweep) && cost > 0
         ? auction(bars, {
             minutes,
             costPct: 2 * cost,
@@ -168,6 +208,7 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
             selective,
             protect,
             eventTime,
+            atrTrail,
             gapMode,
             reward,
             aligned,
@@ -176,6 +217,7 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
     [
       sweep,
       course,
+      isVwap,
       strategy,
       cost,
       bars,
@@ -185,6 +227,7 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
       selective,
       protect,
       eventTime,
+      atrTrail,
       gapMode,
       reward,
       aligned,
@@ -193,7 +236,7 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
   const comparison = useMemo(() => {
     if (!compare) return [];
     const variants = strategies.map((id) => ({ id, original: false }));
-    if (selective || protect) variants.push({ id: strategy, original: true });
+    if (selective || protect || atrTrail) variants.push({ id: strategy, original: true });
     return variants.map(({ id, original }) => {
       const result =
         id === strategy && !original
@@ -205,6 +248,7 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
               forming: !file,
               strategy: id,
               eventTime,
+              atrTrail: !original && atrTrail,
               gapMode,
               reward,
               aligned,
@@ -239,6 +283,7 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
     selective,
     protect,
     eventTime,
+    atrTrail,
     gapMode,
     reward,
     aligned,
@@ -251,47 +296,58 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
   const order = p?.order ?? book.pending?.order;
   const zone = p?.evidence ?? book.pending?.evidence ?? r.course?.evidence;
   const trend = (v?: number) => (v === 1 ? "rising" : v === -1 ? "falling" : "mixed or waiting");
-  const values = course
+  const values = isVwap
     ? ([
-        ["Zone low", zone?.low],
-        ["Zone high", zone?.high],
-        ...(flip
+        ["Upper 2σ", r.band?.upper],
+        ["VWAP", r.band?.mean],
+        ["Lower 2σ", r.band?.lower],
+        ["ATR 14", r.band?.atr],
+        ["Setup level", p?.edge ?? book.pending?.edge],
+      ] as const)
+    : course
+      ? ([
+          ["Zone low", zone?.low],
+          ["Zone high", zone?.high],
+          ...(flip
+            ? ([
+                ["Reaction", zone?.reaction],
+                ["Shift", zone?.shift],
+                ["Limit", order?.limit],
+              ] as const)
+            : ([
+                ["Touches", zone?.touches],
+                [
+                  "Break level",
+                  p?.edge ?? book.pending?.edge ?? (zone?.dir === 1 ? zone.high : zone?.low),
+                ],
+              ] as const)),
+        ] as const)
+      : sweep
+        ? ([
+            ["Swept", order?.swept ?? r.liquidity?.active?.swept],
+            ["Shift", order?.shift ?? r.liquidity?.active?.shift],
+            ["Gap low", order?.low],
+            ["Gap high", order?.high],
+            ["Limit", order?.limit],
+          ] as const)
+        : books
           ? ([
-              ["Reaction", zone?.reaction],
-              ["Shift", zone?.shift],
-              ["Limit", order?.limit],
+              ["Wave high", r.frame?.high],
+              ["Wave mid", r.frame?.mid],
+              ["Wave low", r.frame?.low],
+              ["Prior ATR", r.frame?.atr],
+              ["Trigger", p?.edge ?? book.pending?.edge ?? r.node],
             ] as const)
           : ([
-              ["Touches", zone?.touches],
               [
-                "Break level",
-                p?.edge ?? book.pending?.edge ?? (zone?.dir === 1 ? zone.high : zone?.low),
+                range ? "Opening high" : "Value area high",
+                range ? r.opening?.high : r.balance?.high,
               ],
-            ] as const)),
-      ] as const)
-    : sweep
-      ? ([
-          ["Swept", order?.swept ?? r.liquidity?.active?.swept],
-          ["Shift", order?.shift ?? r.liquidity?.active?.shift],
-          ["Gap low", order?.low],
-          ["Gap high", order?.high],
-          ["Limit", order?.limit],
-        ] as const)
-      : books
-        ? ([
-            ["Wave high", r.frame?.high],
-            ["Wave mid", r.frame?.mid],
-            ["Wave low", r.frame?.low],
-            ["Prior ATR", r.frame?.atr],
-            ["Trigger", p?.edge ?? book.pending?.edge ?? r.node],
-          ] as const)
-        : ([
-            [range ? "Opening high" : "Value area high", range ? r.opening?.high : r.balance?.high],
-            ["Control price", r.balance?.poc],
-            [range ? "Opening low" : "Value area low", range ? r.opening?.low : r.balance?.low],
-            ["VWAP", r.vwap],
-            [range ? "Range edge" : "Retest node", p?.node ?? book.pending?.node ?? r.node],
-          ] as const);
+              ["Control price", r.balance?.poc],
+              [range ? "Opening low" : "Value area low", range ? r.opening?.low : r.balance?.low],
+              ["VWAP", r.vwap],
+              [range ? "Range edge" : "Retest node", p?.node ?? book.pending?.node ?? r.node],
+            ] as const);
   const levels = [...(r.bar?.levels ?? [])].sort((x, y) => y.price - x.price);
   async function upload(f?: File) {
     const id = ++request.current;
@@ -448,7 +504,90 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
       {study && (
         <section className="panel space-y-4 p-5">
           <div className="eyebrow">Experimental · Paper only</div>
-          {course ? (
+          {isVwap ? (
+            <>
+              <h2 className="serif text-2xl">
+                {strategy === "bands" ? "VWAP failed breakout" : "VWAP trend pullback"}
+              </h2>
+              <p className="text-sm leading-relaxed">
+                {strategy === "bands"
+                  ? "In a flat session, wait for an outer band test and a failed break of a 20-bar extreme or prior value boundary. The candle must close back inside the band and reclaim the level."
+                  : "In a trend, wait for a pullback to VWAP. The next candle must close beyond the pullback, in the outer third of its range, with at least the prior 20-bar median volume."}{" "}
+                Entry is simulated at the next qualifying open. The 2R target is recalculated from
+                that fill.
+              </p>
+              <div className="flex flex-wrap items-center gap-3 border-y border-border py-3 text-xs">
+                <span className="font-semibold">
+                  {r.band?.drift == null
+                    ? "Waiting for volume and range"
+                    : Math.abs(r.band.drift) <= flatLimit
+                      ? "Flat VWAP"
+                      : r.band.drift > 0
+                        ? "Rising VWAP"
+                        : "Falling VWAP"}
+                </span>
+                <span>
+                  5-bar change · {r.band?.drift == null ? "—" : r.band.drift.toFixed(3) + " ATR"}
+                </span>
+                <span>Flat within ±{flatLimit} ATR</span>
+                <span>
+                  {r.bar?.levels ? "Trade prices" : "Candle price estimate"} · New York reset
+                </span>
+              </div>
+              <label className="flex items-center gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  checked={trail}
+                  onChange={(e) => setTrail(e.target.checked)}
+                />
+                Trail by 2 ATR after a 1R close
+              </label>
+              <p className="text-xs text-muted-foreground">
+                The trail can only tighten after a completed candle. Changes start on the following
+                bar. Sessions with missing prices or volume pause until the next clean open.
+              </p>
+              <div className="grid gap-2 text-xs sm:grid-cols-2">
+                {[book, sweepStress].map(
+                  (run, i) =>
+                    run && (
+                      <div key={i} className="rounded border border-border p-3">
+                        <p className="font-semibold">
+                          {Number((cost * (i + 1)).toFixed(3))}% round trip · {run.count} closed
+                        </p>
+                        <p className="my-1 font-mono">
+                          {run.meanR == null
+                            ? "No settled trades"
+                            : run.net.toFixed(2) +
+                              "R net · " +
+                              run.meanR.toFixed(3) +
+                              "R per trade"}
+                        </p>
+                        <p>
+                          {run.queued} queued · {run.zoneRejected} rejected for cost or risk ·{" "}
+                          {run.skipped} opens skipped
+                        </p>
+                      </div>
+                    ),
+                )}
+              </div>
+              <p className="text-xs text-muted-foreground">
+                At 0.01% cost, the one-minute failed-break replay lost money on both NQ and ES. The
+                trend setup had just three closed trades across these markets.{" "}
+                <a
+                  className="underline underline-offset-4"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  href={
+                    strategy === "bands"
+                      ? "https://www.youtube.com/watch?v=52UMotdu4Mk&t=4054"
+                      : "https://www.youtube.com/watch?v=sh7xjZXeFHw&t=348"
+                  }
+                >
+                  View the Mind Math Money lesson
+                </a>
+              </p>
+            </>
+          ) : course ? (
             <>
               <h2 className="serif text-2xl">
                 {flip ? "Flip and double sweep" : "Three-touch zone retest"}
@@ -631,7 +770,7 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
             marked time. Open trades keep their stops. The time applies to this session of the app
             across symbols and replays.
           </p>
-          {r.bar && !r.bar.volume && (
+          {!isVwap && r.bar && !r.bar.volume && (
             <p className="text-sm">
               Price only. Volume confirmation and profit-stop adjustments are unavailable. Turn off
               Selective entries to simulate without volume.
@@ -751,9 +890,11 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
               <p className="text-sm">
                 {book.pending.dir > 0 ? "Long" : "Short"} · {book.pending.model} · Proposed stop{" "}
                 {fmtPrice(book.pending.stop)} · Target {fmtPrice(book.pending.target)}.{" "}
-                {order
-                  ? "Limit " + fmtPrice(order.limit) + " on a later return."
-                  : "The next open must still offer 1.3R after costs."}
+                {isVwap
+                  ? "Provisional target. Recheck price, cost and risk at the next open."
+                  : order
+                    ? "Limit " + fmtPrice(order.limit) + " on a later return."
+                    : "The next open must still offer 1.3R after costs."}
               </p>
             )}
             {p && (
@@ -791,21 +932,23 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
                         : "The directional close and opening price both qualified.")}
                 </p>
                 <p className="text-xs leading-relaxed">
-                  {p.dir * (p.stop - p.entry) > 0
-                    ? "Profit stop active after a confirmed 0.75R move with aligned pressure."
-                    : p.stop === p.entry
-                      ? "Stop tightened to entry after a strong 1R close."
-                      : study
-                        ? "Initial stop active."
-                        : rejection
-                          ? "Stop beyond the failed break by " +
-                            (tick ? "one tick." : "2% of the range.")
-                          : opening
-                            ? "Stop beyond the range edge and both breakout bars by " +
-                              (tick ? "one tick." : "2% of the opening range.")
-                            : "Stop beyond the retest extreme with " +
-                              (tick ? "two ticks" : "0.12 ATR") +
-                              " of buffer."}{" "}
+                  {p.atrStop === p.stop
+                    ? "ATR stop active. Last confirmed adjustment applies from the next candle."
+                    : p.dir * (p.stop - p.entry) > 0
+                      ? "Profit stop active after a confirmed 0.75R move with aligned pressure."
+                      : p.stop === p.entry
+                        ? "Stop tightened to entry after a strong 1R close."
+                        : study
+                          ? "Initial stop active."
+                          : rejection
+                            ? "Stop beyond the failed break by " +
+                              (tick ? "one tick." : "2% of the range.")
+                            : opening
+                              ? "Stop beyond the range edge and both breakout bars by " +
+                                (tick ? "one tick." : "2% of the opening range.")
+                              : "Stop beyond the retest extreme with " +
+                                (tick ? "two ticks" : "0.12 ATR") +
+                                " of buffer."}{" "}
                   Full exit at {p.targetBasis}.
                 </p>
                 {preview && (
@@ -858,7 +1001,7 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
             <p className="text-xs leading-relaxed text-muted-foreground">
               {sweep
                 ? "One position at a time. Entries stop at noon ET or a 2R realized loss. Gaps can exceed this limit."
-                : books || course
+                : books || course || isVwap
                   ? "One position at a time. Lock at a 2R realized loss. No entries from 15:45 ET. Gaps can exceed the loss limit."
                   : rejection
                     ? "One attempt per side before 14:30 ET. Lock after a 2R realized loss. " +
@@ -890,7 +1033,8 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
               Same loaded history and {cost}% cost per round trip. Double cost deducts another{" "}
               {cost}% from each original fill. The models have different warm-up periods. Small
               samples and interrupted positions can distort results.
-              {(selective || protect) && " The original row switches both optional rules off."}
+              {(selective || protect || atrTrail) &&
+                " The original row switches off optional entry and stop rules."}
             </p>
             <div className="overflow-auto">
               <table className="w-full min-w-[680px] text-left text-xs">
@@ -970,6 +1114,14 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
                   ? book.winInterval.low.toFixed(1) + "–" + book.winInterval.high.toFixed(1) + "%"
                   : "—",
               ],
+              ...(isVwap
+                ? [
+                    [
+                      "ATR stop exits",
+                      closed.filter((t) => t.reason === "ATR trailing stop").length,
+                    ],
+                  ]
+                : []),
               ["Profit stop exits", closed.filter((t) => t.reason === "Profit stop").length],
             ].map(([label, value]) => (
               <div key={label}>
@@ -1049,7 +1201,8 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
                                 {(100 * t.pressure).toFixed(0)}% directional pressure.
                               </>
                             )}{" "}
-                            Target based on {t.targetBasis}.
+                            Target based on {t.targetBasis}.{" "}
+                            {t.vwapSignal && "Final stop " + fmtPrice(t.stop) + "."}
                           </p>
                         </details>
                       </td>
