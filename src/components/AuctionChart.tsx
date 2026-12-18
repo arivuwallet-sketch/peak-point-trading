@@ -110,8 +110,16 @@ export function AuctionChart({ bars, book }: { bars: FlowBar[]; book: Auction })
           }
         }
       }
+      const combined = book.strategy === "combined";
       const course = book.strategy === "flip" || book.strategy === "body";
-      if (!course && !isVwap && balance && book.strategy !== "books" && book.strategy !== "sweep") {
+      if (
+        !combined &&
+        !course &&
+        !isVwap &&
+        balance &&
+        book.strategy !== "books" &&
+        book.strategy !== "sweep"
+      ) {
         if (book.strategy === "auction") {
           level(balance.high, "VAH", T.text);
           level(balance.low, "VAL", T.text);
@@ -124,6 +132,13 @@ export function AuctionChart({ bars, book }: { bars: FlowBar[]; book: Auction })
         level(p.stop, "STOP", T.stop, true);
         level(p.target, "TP", T.tp, true);
       }
+      if (combined) {
+        const s = p ?? book.pending;
+        if (s && !s.order && !s.evidence) {
+          level(s.edge, "Trigger", T.trail);
+          if (!p) level(s.stop, "STOP", T.stop);
+        }
+      }
       const order = p?.order ?? book.pending?.order;
       const z = p?.evidence ?? book.pending?.evidence ?? book.r.course?.evidence;
       if (z && !order) {
@@ -132,20 +147,20 @@ export function AuctionChart({ bars, book }: { bars: FlowBar[]; book: Auction })
         if (z.shift != null) level(z.shift, "Shift", T.text);
         if (book.pending) {
           level(book.pending.stop, "STOP", T.stop);
-          level(book.pending.target, "TP", T.tp);
+          if (!combined) level(book.pending.target, "TP", T.tp);
         }
       }
       if (order) {
         level(order.shift, "Shift", T.text);
         level(
           order.limit === order.high ? order.low : order.high,
-          course ? "Flip edge" : "Gap edge",
+          course || (p ?? book.pending)?.model === "Flip and sweep" ? "Flip edge" : "Gap edge",
           T.trail,
         );
         if (!p && book.pending) {
           level(order.limit, "LIMIT", T.entry);
           level(book.pending.stop, "STOP", T.stop);
-          level(book.pending.target, "TP", T.tp);
+          if (!combined) level(book.pending.target, "TP", T.tp);
         }
       }
       if (!course && !isVwap && book.strategy !== "sweep" && !opening && (p?.node ?? node) != null)
@@ -192,17 +207,19 @@ export function AuctionChart({ bars, book }: { bars: FlowBar[]; book: Auction })
       className="h-[390px] w-full sm:h-[500px]"
       role="img"
       aria-label={
-        book.strategy === "bands" || book.strategy === "pullback"
-          ? "Session VWAP, two deviation bands, simulated entry, stop and target"
-          : book.strategy === "body" || book.strategy === "flip"
-            ? "Course study with price zone, simulated entry, stop and target"
-            : book.strategy === "sweep"
-              ? "Liquidity sweep and structure shift with gap limit, stop and target"
-              : book.strategy === "books"
-                ? "34-period Wave with simulated entries, stops and targets"
-                : book.strategy !== "auction"
-                  ? "Opening range with session VWAP and simulated trades"
-                  : "Auction chart with session VWAP, prior value area and simulated trades"
+        book.strategy === "combined"
+          ? "Combined paper replay with VWAP, source levels, entry, stop and target"
+          : book.strategy === "bands" || book.strategy === "pullback"
+            ? "Session VWAP, two deviation bands, simulated entry, stop and target"
+            : book.strategy === "body" || book.strategy === "flip"
+              ? "Course study with price zone, simulated entry, stop and target"
+              : book.strategy === "sweep"
+                ? "Liquidity sweep and structure shift with gap limit, stop and target"
+                : book.strategy === "books"
+                  ? "34-period Wave with simulated entries, stops and targets"
+                  : book.strategy !== "auction"
+                    ? "Opening range with session VWAP and simulated trades"
+                    : "Auction chart with session VWAP, prior value area and simulated trades"
       }
     />
   );

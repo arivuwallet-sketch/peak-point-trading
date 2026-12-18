@@ -22,6 +22,7 @@ const at = (t: number) => new Date(t * 1000).toISOString().slice(5, 16).replace(
 const num = (n: number) => n.toLocaleString("en-US", { maximumFractionDigits: 2 });
 const strategies = [
   "auction",
+  "combined",
   "opening",
   "rejection",
   "books",
@@ -33,6 +34,7 @@ const strategies = [
 ] as const;
 const labels = {
   auction: "Auction retest",
+  combined: "Combined · Nine strategies",
   body: "Body zone · Retest",
   bands: "VWAP · Failed break",
   pullback: "VWAP · Trend pullback",
@@ -44,6 +46,19 @@ const labels = {
 };
 
 function entryReason(s: Setup) {
+  const details = s.blend;
+  return (
+    (details
+      ? labels[details.source] +
+        " · " +
+        details.checks.length +
+        "/5 checks · " +
+        details.checks.join(", ") +
+        ". "
+      : "") + sourceReason(s)
+  );
+}
+function sourceReason(s: Setup) {
   if (s.vwapSignal) {
     const { frame, reference, trail } = s.vwapSignal;
     return (
@@ -145,7 +160,8 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
   const isVwap = strategy === "bands" || strategy === "pullback";
   const [trail, setTrail] = useState(false);
   const atrTrail = isVwap && trail;
-  const study = isVwap || course || sweep || strategy === "books";
+  const combined = strategy === "combined";
+  const study = combined || isVwap || course || sweep || strategy === "books";
   const books = strategy === "books";
   const [event, setEvent] = useState("");
   const eventTime =
@@ -296,58 +312,67 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
   const order = p?.order ?? book.pending?.order;
   const zone = p?.evidence ?? book.pending?.evidence ?? r.course?.evidence;
   const trend = (v?: number) => (v === 1 ? "rising" : v === -1 ? "falling" : "mixed or waiting");
-  const values = isVwap
+  const live = p ?? book.pending;
+  const values = combined
     ? ([
-        ["Upper 2σ", r.band?.upper],
-        ["VWAP", r.band?.mean],
-        ["Lower 2σ", r.band?.lower],
-        ["ATR 14", r.band?.atr],
-        ["Setup level", p?.edge ?? book.pending?.edge],
+        ["VWAP", r.vwap],
+        ["Trigger", live?.edge],
+        ["Limit", order?.limit],
+        ["Stop", live?.stop],
+        ["Target", p?.target],
       ] as const)
-    : course
+    : isVwap
       ? ([
-          ["Zone low", zone?.low],
-          ["Zone high", zone?.high],
-          ...(flip
+          ["Upper 2σ", r.band?.upper],
+          ["VWAP", r.band?.mean],
+          ["Lower 2σ", r.band?.lower],
+          ["ATR 14", r.band?.atr],
+          ["Setup level", p?.edge ?? book.pending?.edge],
+        ] as const)
+      : course
+        ? ([
+            ["Zone low", zone?.low],
+            ["Zone high", zone?.high],
+            ...(flip
+              ? ([
+                  ["Reaction", zone?.reaction],
+                  ["Shift", zone?.shift],
+                  ["Limit", order?.limit],
+                ] as const)
+              : ([
+                  ["Touches", zone?.touches],
+                  [
+                    "Break level",
+                    p?.edge ?? book.pending?.edge ?? (zone?.dir === 1 ? zone.high : zone?.low),
+                  ],
+                ] as const)),
+          ] as const)
+        : sweep
+          ? ([
+              ["Swept", order?.swept ?? r.liquidity?.active?.swept],
+              ["Shift", order?.shift ?? r.liquidity?.active?.shift],
+              ["Gap low", order?.low],
+              ["Gap high", order?.high],
+              ["Limit", order?.limit],
+            ] as const)
+          : books
             ? ([
-                ["Reaction", zone?.reaction],
-                ["Shift", zone?.shift],
-                ["Limit", order?.limit],
+                ["Wave high", r.frame?.high],
+                ["Wave mid", r.frame?.mid],
+                ["Wave low", r.frame?.low],
+                ["Prior ATR", r.frame?.atr],
+                ["Trigger", p?.edge ?? book.pending?.edge ?? r.node],
               ] as const)
             : ([
-                ["Touches", zone?.touches],
                 [
-                  "Break level",
-                  p?.edge ?? book.pending?.edge ?? (zone?.dir === 1 ? zone.high : zone?.low),
+                  range ? "Opening high" : "Value area high",
+                  range ? r.opening?.high : r.balance?.high,
                 ],
-              ] as const)),
-        ] as const)
-      : sweep
-        ? ([
-            ["Swept", order?.swept ?? r.liquidity?.active?.swept],
-            ["Shift", order?.shift ?? r.liquidity?.active?.shift],
-            ["Gap low", order?.low],
-            ["Gap high", order?.high],
-            ["Limit", order?.limit],
-          ] as const)
-        : books
-          ? ([
-              ["Wave high", r.frame?.high],
-              ["Wave mid", r.frame?.mid],
-              ["Wave low", r.frame?.low],
-              ["Prior ATR", r.frame?.atr],
-              ["Trigger", p?.edge ?? book.pending?.edge ?? r.node],
-            ] as const)
-          : ([
-              [
-                range ? "Opening high" : "Value area high",
-                range ? r.opening?.high : r.balance?.high,
-              ],
-              ["Control price", r.balance?.poc],
-              [range ? "Opening low" : "Value area low", range ? r.opening?.low : r.balance?.low],
-              ["VWAP", r.vwap],
-              [range ? "Range edge" : "Retest node", p?.node ?? book.pending?.node ?? r.node],
-            ] as const);
+                ["Control price", r.balance?.poc],
+                [range ? "Opening low" : "Value area low", range ? r.opening?.low : r.balance?.low],
+                ["VWAP", r.vwap],
+                [range ? "Range edge" : "Retest node", p?.node ?? book.pending?.node ?? r.node],
+              ] as const);
   const levels = [...(r.bar?.levels ?? [])].sort((x, y) => y.price - x.price);
   async function upload(f?: File) {
     const id = ++request.current;
@@ -504,7 +529,87 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
       {study && (
         <section className="panel space-y-4 p-5">
           <div className="eyebrow">Experimental · Paper only</div>
-          {isVwap ? (
+          {combined ? (
+            <>
+              <h2 className="serif text-2xl">Combined · Nine strategies</h2>
+              <p className="text-sm leading-relaxed">
+                One position at a time. Opposing signals on the same candle cancel each other.
+                Require three of five checks and cap the target at 1.5R from the fill. A setup
+                failure needs two consecutive closed bars. Protective stops remain active
+                throughout.
+              </p>
+              <p className="text-xs text-muted-foreground">
+                {minutes === 5
+                  ? "5m matches the historical selection."
+                  : "Use 5m to reproduce the selected interval. This is a separate 1m simulation."}{" "}
+                Use 0.01% round-trip cost and leave both optional rules off to match the study. The
+                nine sources use their baseline settings.
+              </p>
+              <p className="text-xs leading-relaxed">
+                Historical test · The selected 5m rules won 26 of 67 trades (38.81%) and lost 0.93R
+                after costs on the later dates. The counts below use the currently loaded history.
+              </p>
+              <div className="grid grid-cols-2 gap-3 border-y border-border py-3 sm:grid-cols-4">
+                {(
+                  [
+                    ["Source signals", book.screen.offered],
+                    ["Conflicting bars", book.screen.conflicts],
+                    ["Below threshold", book.screen.weak],
+                    ["Queued", book.queued],
+                  ] as const
+                ).map(([key, value]) => (
+                  <div key={key}>
+                    <div className="eyebrow">{key}</div>
+                    <div className="font-mono text-lg">{value}</div>
+                  </div>
+                ))}
+              </div>
+              <p className="text-sm">
+                {live?.blend
+                  ? labels[live.blend.source] + " · " + live.blend.checks.join(", ")
+                  : book.screen.last}
+              </p>
+              <p className="text-xs text-muted-foreground">
+                Checks include candle close, volume, position relative to VWAP, six-bar momentum and
+                another strategy pointing the same way within 15 minutes. The count is not a win
+                probability.
+              </p>
+              <details className="text-sm">
+                <summary className="cursor-pointer">Wins and net return by source</summary>
+                <div className="mt-2 overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead>
+                      <tr>
+                        <th>Source</th>
+                        <th>Wins / closed</th>
+                        <th>Net R</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {strategies
+                        .filter((id) => id !== "combined")
+                        .map((id) => {
+                          const trades = closed.filter((t) => t.blend?.source === id);
+                          return (
+                            <tr className="border-t border-border" key={id}>
+                              <td className="py-2">{labels[id]}</td>
+                              <td>
+                                {trades.filter((t) => t.net > 0).length} / {trades.length}
+                              </td>
+                              <td>
+                                {trades.length
+                                  ? trades.reduce((s, t) => s + t.net, 0).toFixed(2)
+                                  : "—"}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                    </tbody>
+                  </table>
+                </div>
+              </details>
+            </>
+          ) : isVwap ? (
             <>
               <h2 className="serif text-2xl">
                 {strategy === "bands" ? "VWAP failed breakout" : "VWAP trend pullback"}
@@ -770,7 +875,7 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
             marked time. Open trades keep their stops. The time applies to this session of the app
             across symbols and replays.
           </p>
-          {!isVwap && r.bar && !r.bar.volume && (
+          {!combined && !isVwap && r.bar && !r.bar.volume && (
             <p className="text-sm">
               Price only. Volume confirmation and profit-stop adjustments are unavailable. Turn off
               Selective entries to simulate without volume.
@@ -791,9 +896,11 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
             Selective entries
             <span className="mt-1 block text-xs leading-relaxed text-muted-foreground">
               Require a close in the directional outer third and at least median volume.{" "}
-              {sweep || flip
-                ? "Entry waits for a limit touch."
-                : "Skip entries that lose the level or chase price by more than 0.10R."}
+              {combined
+                ? "Orders at the next open also reject moves beyond 0.10R. Resting limits wait for a later touch."
+                : sweep || flip
+                  ? "Entry waits for a limit touch."
+                  : "Skip entries that lose the level or chase price by more than 0.10R."}
             </span>
           </span>
         </label>
@@ -889,12 +996,16 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
             {book.pending && (
               <p className="text-sm">
                 {book.pending.dir > 0 ? "Long" : "Short"} · {book.pending.model} · Proposed stop{" "}
-                {fmtPrice(book.pending.stop)} · Target {fmtPrice(book.pending.target)}.{" "}
+                {fmtPrice(book.pending.stop)} · {combined ? "Source objective" : "Target"}{" "}
+                {fmtPrice(book.pending.target)}.{" "}
+                {combined && "Final target capped at 1.5R from fill. "}{" "}
                 {isVwap
                   ? "Provisional target. Recheck price, cost and risk at the next open."
                   : order
                     ? "Limit " + fmtPrice(order.limit) + " on a later return."
-                    : "The next open must still offer 1.3R after costs."}
+                    : combined
+                      ? "The source must still offer 1.3R after costs before the cap."
+                      : "The next open must still offer 1.3R after costs."}
               </p>
             )}
             {p && (
@@ -1001,7 +1112,7 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
             <p className="text-xs leading-relaxed text-muted-foreground">
               {sweep
                 ? "One position at a time. Entries stop at noon ET or a 2R realized loss. Gaps can exceed this limit."
-                : books || course || isVwap
+                : combined || books || course || isVwap
                   ? "One position at a time. Lock at a 2R realized loss. No entries from 15:45 ET. Gaps can exceed the loss limit."
                   : rejection
                     ? "One attempt per side before 14:30 ET. Lock after a 2R realized loss. " +
@@ -1148,9 +1259,10 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
               book.filteredOpens +
               " of the skipped opens failed the extra checks · "}
           {opening && book.quietSessions + " sessions skipped for opening volume · "}
-          {book.skipped} {sweep || flip ? "orders" : "opens"} skipped · {book.incomplete} positions
-          excluded after data gaps. {closed.length < 30 ? "Small sample. " : ""}Modeled costs apply
-          to every completed position. Historical win rates cannot predict the next trade.
+          {book.skipped} {sweep || flip || combined ? "orders" : "opens"} skipped ·{" "}
+          {book.incomplete} positions excluded after data gaps.{" "}
+          {closed.length < 30 ? "Small sample. " : ""}Modeled costs apply to every completed
+          position. Historical win rates cannot predict the next trade.
           {closed.length > 0 &&
             " The interval assumes independent trades. Clustered losses can make it too narrow."}
         </p>
@@ -1202,7 +1314,7 @@ export function AuctionDesk({ symbol, candles, minutes, issue, onInterval, refre
                               </>
                             )}{" "}
                             Target based on {t.targetBasis}.{" "}
-                            {t.vwapSignal && "Final stop " + fmtPrice(t.stop) + "."}
+                            {(t.vwapSignal || t.blend) && "Final stop " + fmtPrice(t.stop) + "."}
                           </p>
                         </details>
                       </td>

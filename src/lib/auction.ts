@@ -1,4 +1,15 @@
 import {
+  sources,
+  choose,
+  newScreen,
+  selectedRule,
+  capTarget,
+  type BlendDetails,
+  type BlendRule,
+  type Proposal,
+  type Source,
+} from "./combined";
+import {
   newBands,
   addBar,
   tightenVwap,
@@ -31,9 +42,9 @@ type Model =
   | "VWAP pullback"
   | "Flip and sweep"
   | "Sweep and shift";
-export type Strategy =
-  "auction" | "opening" | "rejection" | "books" | "sweep" | "body" | "flip" | "bands" | "pullback";
+export type Strategy = Source | "combined";
 export type Setup = {
+  blend?: BlendDetails;
   model: Model;
   thesis?: string;
   vwapSignal?: VwapSignal;
@@ -53,6 +64,7 @@ export type Setup = {
   relative: number;
 };
 export type Position = Setup & {
+  warning?: string | undefined;
   trailArmed?: boolean;
   atrStop?: number;
   time: number;
@@ -385,7 +397,45 @@ function clockFor(bar: FlowBar) {
 
 // Reconstruct from the visible feed. Never execute a signal in its own bar.
 // Provisional touches are visible separately and excluded from settled stats.
-export function auction(
+export function auction(bars: FlowBar[], options: Options) {
+  if (options.strategy !== "combined") return replay(bars, options);
+  return combinedReplay(bars, options)(selectedRule);
+}
+
+// Build each independent source once. Signal snapshots are captured at the
+// close before any entry, rejection or exit can be observed.
+export function combinedReplay(bars: FlowBar[], options: Options) {
+  const signals = new Map<number, Proposal[]>();
+  for (const source of sources) {
+    replay(
+      bars,
+      {
+        ...options,
+        strategy: source,
+        protect: false,
+        selective: false,
+        atrTrail: false,
+        gapMode: "first",
+        reward: 3,
+        aligned: false,
+      },
+      (setup) => {
+        const list = signals.get(setup.signal) ?? [];
+        list.push({ source, setup: { ...setup } });
+        signals.set(setup.signal, list);
+      },
+    );
+  }
+  return (rule: BlendRule) =>
+    replay(
+      bars,
+      { ...options, strategy: "combined", protect: rule.early || !!options.protect },
+      undefined,
+      { signals, rule },
+    );
+}
+
+function replay(
   bars: FlowBar[],
   {
     minutes,
@@ -401,7 +451,12 @@ export function auction(
     reward = 3,
     aligned = false,
   }: Options,
+  capture?: (setup: Setup) => void,
+  mix?: { signals: Map<number, Proposal[]>; rule: BlendRule },
 ) {
+  const combined = !!mix;
+  const screen = newScreen();
+  let recent: Proposal[] = [];
   const seconds = minutes * 60;
   const isVwap = strategy === "bands" || strategy === "pullback";
   let bandState = newBands();
@@ -468,6 +523,8 @@ export function auction(
       }
       if (position) incomplete++;
       r = blank(clock.day);
+      recent = [];
+      screen.last = "Waiting for a confirmed setup.";
       if (isVwap) bandState = newBands();
       if (course) {
         stages = courseState();
@@ -477,7 +534,7 @@ export function auction(
         liquidity = sweepState();
         r.liquidity = liquidity;
       }
-      if (books) {
+      if (books || combined) {
         // Aligned rolling arrays. Only read a frame after its bar closes.
         frames = bookFrames(
           bars
@@ -510,11 +567,12 @@ export function auction(
           ? "Incomplete session. Waiting for a clean New York open."
           : "Incomplete session or missing volume. Simulation paused until a clean session.";
       r.state = "Data gap";
+      if (combined) screen.last = "Session interrupted. Wait for a complete new session.";
       if (isVwap) delete r.band;
       if (course) r.course = courseState();
       continue;
     }
-    if (confirmed && books) {
+    if (confirmed && (books || combined)) {
       r.frame = frames[history.length] ?? null;
       if (r.frame) {
         const { low, mid, high } = r.frame;
@@ -523,7 +581,11 @@ export function auction(
     }
     if (pending?.order) {
       const inEvent = eventTime != null && Math.abs(b.time - eventTime) <= 900;
-      if (clock.minute >= (course ? 945 : 720) || b.time >= pending.order.expires || inEvent) {
+      if (
+        clock.minute >= (pending.model === "Flip and sweep" ? 945 : 720) ||
+        b.time >= pending.order.expires ||
+        inEvent
+      ) {
         pending = null;
         skipped++;
         r.state = "Order cancelled";
@@ -544,6 +606,7 @@ export function auction(
       pending = null;
     }
     if (position) {
+      if (position.time === b.time) capTarget(position);
       const exit = managePaper(
         position,
         b,
@@ -554,8 +617,16 @@ export function auction(
         protect,
         tick,
       );
-      if (books && confirmed && !exit && !position.exitNext)
+      if ((books || (combined && isBook(position))) && confirmed && !exit && !position.exitNext)
         position.exitNext = bookExit(position, b.close, r.frame ?? null);
+      if (mix?.rule.confirm && confirmed && !exit) {
+        const reason = position.exitNext;
+        if (b.time - position.time + seconds >= 1800) position.exitNext = "30-minute time limit";
+        else if (reason && !position.warning) {
+          position.warning = reason;
+          position.exitNext = null;
+        } else position.warning = undefined;
+      }
       if (exit && !confirmed) preview = exit;
       if (exit && confirmed) {
         closed.push(exit);
@@ -605,13 +676,28 @@ export function auction(
       if (r.balance && r.opening.ratio != null && r.opening.ratio <= 1) quietSessions++;
     }
     paused =
-      opening || rejection || books || sweep || course || isVwap ? r.sessionR <= -2 : r.losses >= 3;
+      combined || opening || rejection || books || sweep || course || isVwap
+        ? r.sessionR <= -2
+        : r.losses >= 3;
     const next = b.time + seconds;
     const nearEvent = eventTime != null && Math.abs(next - eventTime) <= 900;
-    const windowClosed = clock.minute + minutes >= (course || isVwap ? 945 : 720);
-    if (pending?.order && (next >= pending.order.expires || windowClosed || nearEvent)) {
+    const windowClosed = clock.minute + minutes >= (combined || course || isVwap ? 945 : 720);
+    if (
+      pending?.order &&
+      (next >= pending.order.expires ||
+        windowClosed ||
+        (pending.model === "Sweep and shift" && clock.minute + minutes >= 720) ||
+        nearEvent)
+    ) {
       pending = null;
       skipped++;
+    }
+    const offers = mix?.signals.get(b.time) ?? [];
+    if (mix) {
+      screen.offered += offers.length;
+      recent = recent.filter((x) => b.time - x.setup.signal <= 900);
+      if (offers.length && (position || pending)) screen.busy++;
+      else if (offers.length && (nearEvent || windowClosed || paused)) screen.blocked++;
     }
     const scan: ReturnType<typeof stepSweep> | null =
       isVwap && r.band
@@ -652,22 +738,49 @@ export function auction(
     if (paused) {
       r.state = "Session locked";
       r.why =
-        opening || rejection || books || sweep || course || isVwap
+        combined || opening || rejection || books || sweep || course || isVwap
           ? "Realized session loss reached 2R. No more entries this session."
           : "Three net losses. No more entries this session.";
     } else if (position) {
       r.state = "Managing position";
       r.why = position.exitNext
         ? position.exitNext + ". Exit at next open."
-        : isVwap
-          ? "A close through the setup level exits next open. The protective stop remains active."
-          : course
-            ? "Monitor stop and target. A confirmed close through the far zone edge exits at the next open."
-            : sweep
-              ? "Monitor stop and target. A close through the far gap edge exits at the next open."
-              : books
-                ? "Exit next open on a close through the trigger or loss of the 20-bar mean with opposing MACD."
-                : "Monitor the next close for opposing pressure through the setup level.";
+        : combined
+          ? position.warning
+            ? position.warning +
+              ". A second failure on the next close schedules an exit. The stop stays active."
+            : "Source stop and capped target active. Two consecutive failures or the 30-minute limit schedule a next-open exit."
+          : isVwap
+            ? "A close through the setup level exits next open. The protective stop remains active."
+            : course
+              ? "Monitor stop and target. A confirmed close through the far zone edge exits at the next open."
+              : sweep
+                ? "Monitor stop and target. A close through the far gap edge exits at the next open."
+                : books
+                  ? "Exit next open on a close through the trigger or loss of the 20-bar mean with opposing MACD."
+                  : "Monitor the next close for opposing pressure through the setup level.";
+    } else if (mix) {
+      if (nearEvent || windowClosed) {
+        r.state = nearEvent ? "Event window" : "Entry window closed";
+        r.why = nearEvent ? "Near the marked announcement." : "Entries stop at 15:45 ET.";
+      } else if (pending?.order) {
+        r.state = "Limit waiting";
+        r.node = pending.node;
+        r.why =
+          "Waiting for a return to the " +
+          (pending.model === "Flip and sweep" ? "flip zone." : "gap before noon ET.");
+      } else {
+        pending = choose(offers, recent, history, r, mix.rule, tick, screen);
+        r.state = pending
+          ? "Combined setup"
+          : offers.length
+            ? "Passed over"
+            : "Scanning nine strategies";
+        r.why = offers.length
+          ? screen.last
+          : "Wait for a closed-bar setup with enough confirmation and no opposing signal.";
+        if (pending) r.node = pending.node;
+      }
     } else if (scan) {
       if (windowClosed || nearEvent) {
         r.state = windowClosed ? "Entry window closed" : "Event window";
@@ -729,6 +842,7 @@ export function auction(
     } else if (history.length < 13 || clock.minute + minutes < 585)
       r.why = "Building the opening range and volume baseline.";
     else pending = candidate(history, r, balances, tick, costPct);
+    if (mix && !nearEvent && !windowClosed && !paused) recent.push(...offers);
     if (selective && pending && pending.signal === b.time) {
       const reason = screenEntry(pending, b, r.relative);
       if (reason) {
@@ -744,12 +858,15 @@ export function auction(
           r.why += " Volume and close passed. Reject a gap beyond 0.10R in the trade direction.";
       }
     }
-    if (pending && (pending.order || course || isVwap) && pending.signal === b.time) queued++;
+    if (pending && pending.signal === b.time) capture?.(pending);
+    if (pending && (combined || pending.order || course || isVwap) && pending.signal === b.time)
+      queued++;
   }
   return {
     r,
     queued,
     zoneRejected,
+    screen,
     strategy,
     selective,
     protect,
